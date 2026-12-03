@@ -38,12 +38,24 @@ class _MessageBubbleState extends State<MessageBubble> {
     });
   }
 
+  String _formatClock(Object? rawTime) {
+    if (rawTime == null) return '';
+    final dt = rawTime is num
+        ? DateTime.fromMillisecondsSinceEpoch(rawTime.toInt())
+        : DateTime.tryParse(rawTime.toString())?.toLocal();
+    if (dt == null || dt.year < 2000) return '';
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mm = dt.minute.toString().padLeft(2, '0');
+    return '$hh:$mm';
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = context.lx;
     final msg = widget.message;
     final resolvedImages = msg.imageUrls.map(widget.resolveImageUrl).toList();
     final text = msg.text ?? '';
+    final clock = _formatClock(msg.createTime);
 
     if (_isUser) {
       return Padding(
@@ -70,7 +82,7 @@ class _MessageBubbleState extends State<MessageBubble> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       if (resolvedImages.isNotEmpty) ...[
-                        _ImageGrid(urls: resolvedImages),
+                        MessageImageGrid(urls: resolvedImages),
                         if (text.trim().isNotEmpty) const SizedBox(height: 8),
                       ],
                       if (text.isNotEmpty)
@@ -87,10 +99,20 @@ class _MessageBubbleState extends State<MessageBubble> {
                     ],
                   ),
                 ),
-                if (text.isNotEmpty)
+                if (text.isNotEmpty || clock.isNotEmpty)
                   Padding(
-                    padding: const EdgeInsets.only(top: 4, right: 4),
-                    child: _CopyActionButton(copied: _copied, onTap: _copyText),
+                    padding: const EdgeInsets.only(top: 5, right: 4),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (clock.isNotEmpty) ...[
+                          Text(clock, style: TextStyle(fontSize: 11.5, color: colors.textFaint)),
+                          if (text.isNotEmpty) const SizedBox(width: 8),
+                        ],
+                        if (text.isNotEmpty)
+                          _CopyActionButton(copied: _copied, onTap: _copyText),
+                      ],
+                    ),
                   ),
               ],
             ),
@@ -105,13 +127,14 @@ class _MessageBubbleState extends State<MessageBubble> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (resolvedImages.isNotEmpty) ...[
-            _ImageGrid(urls: resolvedImages),
+            MessageImageGrid(urls: resolvedImages),
             if (text.trim().isNotEmpty) const SizedBox(height: 10),
           ],
           if (text.trim().isNotEmpty)
             LxMarkdownBody(
               data: text,
               resolveImageUrl: widget.resolveImageUrl,
+              streaming: msg.isStreaming,
             )
           else if (msg.isStreaming)
             Row(
@@ -142,8 +165,8 @@ class _MessageBubbleState extends State<MessageBubble> {
   }
 }
 
-class _ImageGrid extends StatelessWidget {
-  const _ImageGrid({required this.urls});
+class MessageImageGrid extends StatelessWidget {
+  const MessageImageGrid({super.key, required this.urls});
 
   final List<String> urls;
 

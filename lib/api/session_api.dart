@@ -295,17 +295,64 @@ class TurnViewVO {
   }
 }
 
+class ChatTurnVO {
+  const ChatTurnVO({
+    required this.turnId,
+    this.status,
+    this.modelName,
+    this.modelProvider,
+    this.inputTokens,
+    this.outputTokens,
+    this.totalTokens,
+    this.elapsedMs,
+    this.startedAt,
+    this.completedAt,
+    this.errorReason,
+  });
+
+  final String turnId;
+  final String? status;
+  final String? modelName;
+  final String? modelProvider;
+  final int? inputTokens;
+  final int? outputTokens;
+  final int? totalTokens;
+  final int? elapsedMs;
+  final Object? startedAt;
+  final Object? completedAt;
+  final String? errorReason;
+
+  factory ChatTurnVO.fromJson(Map<String, dynamic> json) {
+    int? asInt(Object? v) => v is num ? v.toInt() : int.tryParse(v?.toString() ?? '');
+    return ChatTurnVO(
+      turnId: json['turnId']?.toString() ?? '',
+      status: json['status']?.toString(),
+      modelName: json['modelName']?.toString(),
+      modelProvider: json['modelProvider']?.toString(),
+      inputTokens: asInt(json['inputTokens']),
+      outputTokens: asInt(json['outputTokens']),
+      totalTokens: asInt(json['totalTokens']),
+      elapsedMs: asInt(json['elapsedMs']),
+      startedAt: json['startedAt'],
+      completedAt: json['completedAt'],
+      errorReason: json['errorReason']?.toString(),
+    );
+  }
+}
+
 class SessionMessagePageVO {
   const SessionMessagePageVO({
     required this.records,
     this.nextCursor,
     required this.hasMore,
+    this.turns = const {},
     this.turnViews = const {},
   });
 
   final List<SessionMessageVO> records;
   final String? nextCursor;
   final bool hasMore;
+  final Map<String, ChatTurnVO> turns;
   final Map<String, TurnViewVO> turnViews;
 
   factory SessionMessagePageVO.fromJson(Map<String, dynamic>? json) {
@@ -313,6 +360,15 @@ class SessionMessagePageVO {
         .whereType<Map>()
         .map((item) => SessionMessageVO.fromJson(Map<String, dynamic>.from(item)))
         .toList();
+    final rawTurns = json?['turns'];
+    final parsedTurns = <String, ChatTurnVO>{};
+    if (rawTurns is Map) {
+      rawTurns.forEach((key, value) {
+        if (value is Map) {
+          parsedTurns[key.toString()] = ChatTurnVO.fromJson(Map<String, dynamic>.from(value));
+        }
+      });
+    }
     final rawTurnViews = json?['turnViews'];
     final parsedViews = <String, TurnViewVO>{};
     if (rawTurnViews is Map) {
@@ -326,6 +382,7 @@ class SessionMessagePageVO {
       records: list,
       nextCursor: json?['nextCursor']?.toString(),
       hasMore: json?['hasMore'] == true,
+      turns: parsedTurns,
       turnViews: parsedViews,
     );
   }

@@ -2,10 +2,55 @@ import 'dart:convert';
 import '../api/session_api.dart';
 import '../api/sse_client.dart';
 import '../utils/tool_call_card.dart';
+import '../utils/tool_display.dart';
 
 sealed class ChatRenderItem {
   const ChatRenderItem(this.key);
   final String key;
+}
+
+class UserMessageRenderItem extends ChatRenderItem {
+  const UserMessageRenderItem(
+    super.key, {
+    required this.message,
+    this.startedAtMillis,
+  });
+
+  final SessionMessageVO message;
+  final int? startedAtMillis;
+}
+
+class AssistantTurnRenderItem extends ChatRenderItem {
+  const AssistantTurnRenderItem(
+    super.key, {
+    required this.turnId,
+    required this.status,
+    required this.isRunning,
+    required this.isSuspended,
+    required this.isTerminal,
+    required this.processSteps,
+    required this.promptDecks,
+    required this.bodyText,
+    required this.bodyImageUrls,
+    required this.bodyStreaming,
+    this.turnMeta,
+    this.errorNotice,
+    this.startedAtMillis,
+  });
+
+  final String turnId;
+  final String status;
+  final bool isRunning;
+  final bool isSuspended;
+  final bool isTerminal;
+  final List<ProcessTimelineStep> processSteps;
+  final List<List<PromptCard>> promptDecks;
+  final String bodyText;
+  final List<String> bodyImageUrls;
+  final bool bodyStreaming;
+  final ChatTurnVO? turnMeta;
+  final String? errorNotice;
+  final int? startedAtMillis;
 }
 
 class ToolRenderItem extends ChatRenderItem {
@@ -60,13 +105,14 @@ int _toMillis(Object? raw) {
 
 /// 单一权威来源的会话轮次/块状态协调器。
 ///
-/// 历史查询（`turnViews` + `records`）与实时 SSE（`TURN_SNAPSHOT` / `BLOCK_UPSERT` /
-/// 框架流式增量事件）共用同一套按 `turnId` -> `(responseId, order)` -> `blockId`
-/// 的合并与排序逻辑，消除跨工具步思考/正文重复及乱序问题。
+/// 历史查询（`turns` / `turnViews` + `records`）与实时 SSE（`TURN_SNAPSHOT` /
+/// `BLOCK_UPSERT` / 框架流式增量事件）共用同一套按 `turnId` -> `(responseId, order)` ->
+/// `blockId` 的合并与排序逻辑，按 PC 端回答组粒度产出渲染条目。
 class ChatTurnStore {
   static const String _syntheticLiveTurnId = '__live__';
 
   final Map<String, _TurnEntry> _turns = {};
+  final Map<String, ChatTurnVO> _turnMetas = {};
   final Map<String, SessionMessageVO> _recordsById = {};
   final Map<String, ToolCallVO> _toolCallsById = {};
 
@@ -110,16 +156,19 @@ class ChatTurnStore {
     }
   }
 
-  /// 合并后端分页结果（`turnViews` 为轮次权威块视图，`records` 为旧数据兜底与审批卡载荷来源）。
+  /// 合并后端分页结果（`turns` / `turnViews` 为权威，兼容无 `turnView` 的老记录）。
   void applyMessagePage(SessionMessagePageVO page) {
     for (final msg in page.records) {
       final tc = msg.toolCall;
       if (tc != null && tc.id != null && tc.id!.isNotEmpty) {
         _toolCallsById[tc.id!] = tc;
       }
-      final key = _recordKey(msg);
-      _recordsById[key] = msg;
+      _recordsById[_recordKey(msg)] = msg;
     }
+
+    page.turns.forEach((key, meta) {
+      _turnMetas[key] = meta;
+    });
 
     page.turnViews.forEach((_, view) {
       _upsertTurnView(view);
@@ -130,8 +179,6 @@ class ChatTurnStore {
   }
 
   /// 消费单条 SSE 事件（严格按当前会话 `sessionId` 过滤，忽略子代理会话帧）。
-  ///
-  /// 返回值指示是否需要外部触发补充操作（例如需要拉取历史审批卡或弹出错误提示）。
   SseApplyEffect applySseEvent(RawSseEvent raw, String sessionId) {
     final data = raw.data;
     if (data == null) return const SseApplyEffect();
@@ -158,13 +205,16 @@ class ChatTurnStore {
           _runStatus = 'SUSPENDED';
           _activeTurnId = view.turnId;
         } else if (view.status == 'COMPLETED' || view.status == 'FAILED' || view.status == 'CANCELLED') {
-          if (_activeTurnId == null || _activeTurnId == view.turnId || _activeTurnId == _syntheticLiveTurnId) {
+          if (_activeTurnId == null ||
+              _activeTurnId == view.turnId ||
+              _activeTurnId == _syntheticLiveTurnId) {
             _runStatus = 'IDLE';
           }
         }
         _maybeClearOptimistic();
         final hasPromised = view.blocks.any((b) => b.type == 'TOOL' && b.status == 'PROMISED');
-        return SseApplyEffect(shouldReconcile: hasPromised);
+        final needTurnMeta = view.status == 'COMPLETED' || view.status == 'FAILED' || view.status == 'CANCELLED';
+        return SseApplyEffect(shouldReconcile: hasPromised || needTurnMeta);
     }
 
     // 框架运行时事件：按 metaData.sessionId 严格过滤归属。
@@ -190,6 +240,7 @@ class ChatTurnStore {
         }
         final turn = _obtainTurn(turnId);
         turn.status = 'RUNNING';
+        turn.startedAtMillis ??= DateTime.now().millisecondsSinceEpoch;
         return const SseApplyEffect();
 
       case 'PARTIAL_THINKING':
@@ -354,11 +405,10 @@ class ChatTurnStore {
     return const SseApplyEffect();
   }
 
-  /// 生成用于列表展示的升序渲染条目（`ListView(reverse: true)` 会从底向上读取）。
+  /// 生成用于列表展示的升序渲染条目（`ListView(reverse: true)` 从底向上渲染）。
   List<ChatRenderItem> buildRenderItems() {
     final items = <ChatRenderItem>[];
 
-    // 先收集无 turnView 覆盖的老消息（旧历史或孤儿记录）。
     final legacyTurnIds = <String>{};
     final orphanRecords = <SessionMessageVO>[];
     final legacyByTurn = <String, List<SessionMessageVO>>{};
@@ -376,13 +426,11 @@ class ChatTurnStore {
       legacyByTurn.putIfAbsent(tid, () => []).add(msg);
     }
 
-    // 1. 孤儿消息（无 turnId，最早的遗留格式）
     if (orphanRecords.isNotEmpty) {
       orphanRecords.sort(_compareRecords);
       _appendLegacyRecords(items, orphanRecords);
     }
 
-    // 2. 所有带 turnId 的轮次按数字雪花 ID 升序排列（优先 TurnView，无 TurnView 则走降级行渲染）。
     final allTurnIds = <String>{..._turns.keys, ...legacyTurnIds}.toList()
       ..sort((a, b) {
         if (a == _syntheticLiveTurnId) return 1;
@@ -401,29 +449,38 @@ class ChatTurnStore {
       }
     }
 
-    // 3. 若刚发送的乐观用户气泡尚未被权威轮次取代，挂在末尾对应真实位置。
     final opt = _optimistic;
     if (opt != null) {
       final insertIdx = _findOptimisticInsertIndex(items, opt);
       items.insert(
         insertIdx,
-        MessageRenderItem(
+        UserMessageRenderItem(
           'optimistic:${opt.commandId}',
-          SessionMessageVO(
+          message: SessionMessageVO(
             id: 'optimistic-${opt.commandId}',
             type: 'USER',
             text: opt.text,
             imageUrls: opt.imageUrls,
             createTime: opt.createdAtMillis,
           ),
+          startedAtMillis: opt.createdAtMillis,
         ),
       );
       if (_runStatus == 'RUNNING' && insertIdx == items.length - 1) {
-        // 尚无任何实时块到达时的轻量占位。
         items.add(
-          const MessageRenderItem(
+          AssistantTurnRenderItem(
             'live:waiting',
-            SessionMessageVO(id: 'live:waiting', type: 'AI', text: '', isStreaming: true),
+            turnId: _syntheticLiveTurnId,
+            status: 'RUNNING',
+            isRunning: true,
+            isSuspended: false,
+            isTerminal: false,
+            processSteps: const [],
+            promptDecks: const [],
+            bodyText: '',
+            bodyImageUrls: const [],
+            bodyStreaming: false,
+            startedAtMillis: opt.createdAtMillis,
           ),
         );
       }
@@ -433,7 +490,6 @@ class ChatTurnStore {
   }
 
   int _findOptimisticInsertIndex(List<ChatRenderItem> items, _OptimisticTurn opt) {
-    // 如果已收到新 turnId > afterTurnId 的流式块（但尚缺 userMessage），把乐观提问插在它之前。
     for (var i = 0; i < items.length; i++) {
       final key = items[i].key;
       if (key.startsWith('turn:')) {
@@ -452,18 +508,23 @@ class ChatTurnStore {
 
   void _appendTurnItems(List<ChatRenderItem> items, _TurnEntry turn) {
     final prefix = 'turn:${turn.turnId}';
+    final turnMeta = _turnMetas[turn.turnId];
+    final startedAtMillis = _resolveStartedAtMillis(turn, turnMeta);
+
     final userText = turn.userMessage ?? '';
     if (userText.isNotEmpty || turn.userImageUrls.isNotEmpty) {
       items.add(
-        MessageRenderItem(
+        UserMessageRenderItem(
           '$prefix:user',
-          SessionMessageVO(
+          message: SessionMessageVO(
             id: turn.userMessageId ?? '$prefix:user',
             turnId: turn.turnId,
             type: 'USER',
             text: userText,
             imageUrls: turn.userImageUrls,
+            createTime: startedAtMillis,
           ),
+          startedAtMillis: startedAtMillis,
         ),
       );
     }
@@ -471,119 +532,149 @@ class ChatTurnStore {
     for (final supp in turn.resumeSupplements) {
       if (supp.text.trim().isEmpty) continue;
       items.add(
-        MessageRenderItem(
+        UserMessageRenderItem(
           '$prefix:supp:${supp.messageId}',
-          SessionMessageVO(
+          message: SessionMessageVO(
             id: supp.messageId,
             turnId: turn.turnId,
             type: 'USER',
             text: supp.text,
             createTime: supp.createdAt,
           ),
+          startedAtMillis: _toMillis(supp.createdAt),
         ),
       );
     }
 
-    final sortedTexts = turn.textBlocks.values.toList()..sort(_compareBlocks);
-    final sortedTools = turn.toolBlocks.values.toList()..sort(_compareBlocks);
-
-    // 合并全部块并严格按 (responseId, order) 升序排列。
     final allBlocks = <_OrderedBlock>[
-      for (final b in sortedTexts) _OrderedTextBlock(b),
-      for (final b in sortedTools) _OrderedToolBlock(b),
+      for (final b in turn.textBlocks.values) _OrderedTextBlock(b),
+      for (final b in turn.toolBlocks.values) _OrderedToolBlock(b),
     ]..sort((a, b) => _compareBlockCoords(a.responseId, a.order, a.blockId, b.responseId, b.order, b.blockId));
 
-    // 与 PC `turnRenderState.ts` 对齐：
-    // 过程区（思考、工具、以及非正文 Text）按精确 (responseId, order) 排在前面，
-    // 权威定稿正文 (`isBody == true`) 固定排在轮次末尾，避免后置内部提醒（如 wiki 沉淀）覆盖正文位置。
-    final processBlocks = <_OrderedBlock>[];
-    final bodyBlocks = <_OrderedTextBlock>[];
+    final effectiveStatus = _resolveEffectiveTurnStatus(turn, turnMeta);
+    final isRunning = effectiveStatus == 'RUNNING' || effectiveStatus == 'ACCEPTED';
+    final isSuspended = effectiveStatus == 'WAITING';
+    final isTerminal =
+        effectiveStatus == 'COMPLETED' || effectiveStatus == 'FAILED' || effectiveStatus == 'CANCELLED';
+
+    final processSteps = <ProcessTimelineStep>[];
+    final promptDecks = <List<PromptCard>>[];
+    final decksByGroup = <String, List<PromptCard>>{};
+    final bodyTexts = <String>[];
+    final bodyImages = <String>[];
+    var bodyStreaming = false;
+
     for (final entry in allBlocks) {
-      if (entry is _OrderedTextBlock && entry.block.isBody == true) {
-        bodyBlocks.add(entry);
-      } else {
-        processBlocks.add(entry);
-      }
-    }
-
-    final turnActive = turn.status == 'RUNNING' || turn.status == 'ACCEPTED';
-    final decks = <String, List<PromptCard>>{};
-
-    for (final entry in processBlocks) {
       if (entry is _OrderedTextBlock) {
         final blk = entry.block;
+        final active = isRunning && !blk.complete;
+        if (blk.isBody == true) {
+          if (blk.text.trim().isNotEmpty) bodyTexts.add(blk.text);
+          if (blk.imageUrls.isNotEmpty) bodyImages.addAll(blk.imageUrls);
+          if (active) bodyStreaming = true;
+          continue;
+        }
         if (blk.type == 'THINKING') {
           if (blk.text.trim().isEmpty) continue;
-          items.add(
-            ThinkingRenderItem(
-              '$prefix:${blk.blockId}',
-              blk.text,
-              streaming: turnActive && !blk.complete,
+          processSteps.add(
+            ThoughtProcessStep(
+              id: blk.blockId,
+              text: blk.text,
+              streaming: active,
             ),
           );
         } else {
           if (blk.text.trim().isEmpty && blk.imageUrls.isEmpty) continue;
-          items.add(
-            MessageRenderItem(
-              '$prefix:${blk.blockId}',
-              SessionMessageVO(
-                id: '$prefix:${blk.blockId}',
-                turnId: turn.turnId,
-                type: 'AI',
+          if (blk.imageUrls.isNotEmpty) {
+            bodyImages.addAll(blk.imageUrls);
+          }
+          if (blk.text.trim().isNotEmpty) {
+            processSteps.add(
+              TextProcessStep(
+                id: blk.blockId,
                 text: blk.text,
-                imageUrls: blk.imageUrls,
-                isStreaming: turnActive && !blk.complete,
+                streaming: active,
               ),
-            ),
-          );
+            );
+          }
         }
       } else if (entry is _OrderedToolBlock) {
         final tc = _resolveToolCallVO(entry.block);
         if (tc.type == 'PROMISE') {
           final card = toPromptCard(tc);
           final groupKey = '${turn.turnId}:${card.kind.wire}:${card.pending}';
-          final existing = decks[groupKey];
+          final existing = decksByGroup[groupKey];
           if (existing != null) {
             existing.add(card);
           } else {
             final group = [card];
-            decks[groupKey] = group;
-            items.add(CardsRenderItem('$prefix:${entry.block.blockId}', group));
+            decksByGroup[groupKey] = group;
+            promptDecks.add(group);
           }
         } else {
-          items.add(ToolRenderItem('$prefix:${entry.block.blockId}', tc));
+          processSteps.add(
+            ToolProcessStep(
+              id: entry.block.blockId,
+              toolCall: tc,
+            ),
+          );
         }
       }
     }
 
-    for (final entry in bodyBlocks) {
-      final blk = entry.block;
-      if (blk.text.trim().isEmpty && blk.imageUrls.isEmpty) continue;
+    final bodyText = bodyTexts.join('\n\n');
+    final hasAssistantContent = processSteps.isNotEmpty ||
+        promptDecks.isNotEmpty ||
+        bodyText.isNotEmpty ||
+        bodyImages.isNotEmpty ||
+        isRunning ||
+        isTerminal;
+
+    if (hasAssistantContent) {
       items.add(
-        MessageRenderItem(
-          '$prefix:${blk.blockId}',
-          SessionMessageVO(
-            id: '$prefix:${blk.blockId}',
-            turnId: turn.turnId,
-            type: 'AI',
-            text: blk.text,
-            imageUrls: blk.imageUrls,
-            isStreaming: turnActive && !blk.complete,
-          ),
+        AssistantTurnRenderItem(
+          '$prefix:assistant',
+          turnId: turn.turnId,
+          status: effectiveStatus,
+          isRunning: isRunning,
+          isSuspended: isSuspended,
+          isTerminal: isTerminal,
+          processSteps: processSteps,
+          promptDecks: promptDecks,
+          bodyText: bodyText,
+          bodyImageUrls: bodyImages,
+          bodyStreaming: bodyStreaming,
+          turnMeta: turnMeta,
+          errorNotice: turn.errorNotice ?? turnMeta?.errorReason,
+          startedAtMillis: startedAtMillis,
         ),
       );
     }
+  }
 
-    // 失败终态且尚未产出任何正文或自定义块时，补充可读的失败提示。
-    if (turn.status == 'FAILED' && turn.errorNotice != null && bodyBlocks.isEmpty) {
-      items.add(NoticeRenderItem('$prefix:error', turn.errorNotice!));
+  String _resolveEffectiveTurnStatus(_TurnEntry turn, ChatTurnVO? meta) {
+    final live = turn.status.toUpperCase();
+    final metaStatus = (meta?.status ?? '').toUpperCase();
+    if (live == 'COMPLETED' || live == 'FAILED' || live == 'CANCELLED') return live;
+    if (metaStatus == 'COMPLETED' || metaStatus == 'FAILED' || metaStatus == 'CANCELLED') {
+      return metaStatus;
     }
+    return live.isNotEmpty ? live : (metaStatus.isNotEmpty ? metaStatus : 'ACCEPTED');
+  }
+
+  int? _resolveStartedAtMillis(_TurnEntry turn, ChatTurnVO? meta) {
+    final fromMeta = _toMillis(meta?.startedAt);
+    if (fromMeta > 0) return fromMeta;
+    return turn.startedAtMillis;
   }
 
   ToolCallVO _resolveToolCallVO(_ToolBlockEntry blk) {
     final cached = _toolCallsById[blk.toolCallId];
     final mappedStatus = _mapBlockToolStatus(blk.status);
-    final decodedInput = _tryDecodeJson(blk.arguments);
+    final decodedArgs = _tryDecodeJson(blk.arguments);
+    final wrappedInput = decodedArgs is Map && !decodedArgs.containsKey('args')
+        ? <String, dynamic>{'args': decodedArgs}
+        : decodedArgs;
     final decodedOutput = _tryDecodeMap(blk.output);
 
     if (cached != null && cached.type == 'PROMISE') {
@@ -600,7 +691,7 @@ class ChatTurnStore {
         unavailableReason: cached.unavailableReason,
         title: cached.title ?? blk.toolName,
         content: cached.content,
-        rawInput: cached.rawInput ?? decodedInput ?? blk.arguments,
+        rawInput: cached.rawInput ?? wrappedInput ?? blk.arguments,
         rawOutput: cached.rawOutput ?? decodedOutput,
         metaData: cached.metaData ?? _buildToolMetaData(blk),
         pending: mappedStatus == 'pending',
@@ -627,7 +718,7 @@ class ChatTurnStore {
       unavailableReason: cached?.unavailableReason,
       title: cached?.title ?? blk.toolName,
       content: cached?.content,
-      rawInput: cached?.rawInput ?? decodedInput ?? blk.arguments,
+      rawInput: cached?.rawInput ?? wrappedInput ?? blk.arguments,
       rawOutput: decodedOutputFallback ?? cached?.rawOutput,
       metaData: cached?.metaData ?? _buildToolMetaData(blk),
       pending: mappedStatus == 'pending',
@@ -761,6 +852,7 @@ class ChatTurnStore {
     final synthetic = _turns.remove(_syntheticLiveTurnId);
     if (synthetic == null) return;
     final target = _obtainTurn(realTurnId);
+    target.startedAtMillis ??= synthetic.startedAtMillis;
     for (final entry in synthetic.textBlocks.entries) {
       target.textBlocks.putIfAbsent(entry.key, () => entry.value);
     }
@@ -773,6 +865,7 @@ class ChatTurnStore {
     if (view.turnId.isEmpty) return;
     _promoteSyntheticTurn(view.turnId);
     final entry = _obtainTurn(view.turnId);
+    entry.startedAtMillis ??= _optimistic?.createdAtMillis;
 
     final incomingVer = parseNumericId(view.viewVersion) ?? BigInt.zero;
     if (isSnapshot && entry.viewVersion != null && incomingVer < entry.viewVersion!) {
@@ -809,13 +902,16 @@ class ChatTurnStore {
     }
   }
 
-  /// 历史分页中可能存在状态为 ERROR/FAILED 但尚未产出 TurnView 块的补全数据。
   void _reconcileLegacyRecordsWithoutTurnView() {
     for (final msg in _recordsById.values) {
       final tid = msg.turnId;
       if (tid == null || tid.isEmpty) continue;
       final turn = _turns[tid];
       if (turn == null) continue;
+      if (msg.type == 'USER' && turn.startedAtMillis == null) {
+        final t = _toMillis(msg.createTime);
+        if (t > 0) turn.startedAtMillis = t;
+      }
       if ((msg.type == 'ERROR' || msg.type == 'SYSTEM') && (msg.text?.trim().isNotEmpty ?? false)) {
         turn.errorNotice ??= msg.text!.trim();
       }
@@ -832,6 +928,7 @@ class ChatTurnStore {
       final hasUser =
           (entry.value.userMessage?.isNotEmpty ?? false) || entry.value.userImageUrls.isNotEmpty;
       if (isNewer && hasUser) {
+        entry.value.startedAtMillis ??= opt.createdAtMillis;
         _optimistic = null;
         return;
       }
@@ -876,6 +973,7 @@ class _TurnEntry {
   List<String> userImageUrls = const [];
   List<ResumeSupplementVO> resumeSupplements = const [];
   String? errorNotice;
+  int? startedAtMillis;
 
   final Map<String, _TextBlockEntry> textBlocks = {};
   final Map<String, _ToolBlockEntry> toolBlocks = {};
@@ -990,7 +1088,6 @@ class _TurnEntry {
   }) {
     final blockId = 'tool:$toolCallId';
     final existing = toolBlocks[blockId];
-    // 已有终态版本号时不让延迟到达的 STARTED 事件把状态回退。
     final alreadyTerminal = existing != null &&
         existing.status != 'STARTED' &&
         existing.status != 'STREAMING';
@@ -1060,10 +1157,6 @@ class _OrderedToolBlock implements _OrderedBlock {
   int get order => block.order;
 }
 
-int _compareBlocks(_OrderedBlockMixin a, _OrderedBlockMixin b) {
-  return _compareBlockCoords(a.responseId, a.order, a.blockId, b.responseId, b.order, b.blockId);
-}
-
 int _compareBlockCoords(
   String? respA,
   int orderA,
@@ -1081,13 +1174,7 @@ int _compareBlockCoords(
   return idA.compareTo(idB);
 }
 
-mixin _OrderedBlockMixin {
-  String get blockId;
-  String? get responseId;
-  int get order;
-}
-
-class _TextBlockEntry with _OrderedBlockMixin {
+class _TextBlockEntry {
   _TextBlockEntry({
     required this.blockId,
     required this.type,
@@ -1095,12 +1182,9 @@ class _TextBlockEntry with _OrderedBlockMixin {
     required this.order,
   });
 
-  @override
   final String blockId;
   final String type;
-  @override
   String? responseId;
-  @override
   int order;
   String text = '';
   bool complete = false;
@@ -1139,7 +1223,7 @@ class _TextBlockEntry with _OrderedBlockMixin {
   }
 }
 
-class _ToolBlockEntry with _OrderedBlockMixin {
+class _ToolBlockEntry {
   _ToolBlockEntry({
     required this.blockId,
     required this.toolCallId,
@@ -1162,12 +1246,9 @@ class _ToolBlockEntry with _OrderedBlockMixin {
     this.truncated,
   });
 
-  @override
   final String blockId;
   final String toolCallId;
-  @override
   final String? responseId;
-  @override
   final int order;
   final String status;
   final String? toolName;

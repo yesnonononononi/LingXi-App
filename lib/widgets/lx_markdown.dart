@@ -6,8 +6,11 @@ import 'package:url_launcher/url_launcher.dart';
 import '../theme/lx_theme.dart';
 import 'image_lightbox.dart';
 
-/// PC 端 `markdown.css` 排版还原组件：块级原生渲染 + 代码块工具栏 + 横向表格 + 链接外跳。
-class LxMarkdownBody extends StatelessWidget {
+/// PC 端 `markdown.css` + `stream-animation.css` 排版还原组件：
+/// - 块级原生渲染 + 代码块右上角悬浮胶囊（语言 + 复制）；
+/// - 横向表格与外链安全打开；
+/// - 流式输出时仅对新增尾部片段做 480ms `0.2 -> 1.0` 渐显（`codex-text-arrival`），已定型前缀零闪烁。
+class LxMarkdownBody extends StatefulWidget {
   const LxMarkdownBody({
     super.key,
     required this.data,
@@ -16,6 +19,7 @@ class LxMarkdownBody extends StatelessWidget {
     this.baseLineHeight = 1.72,
     this.baseColor,
     this.selectable = true,
+    this.streaming = false,
   });
 
   final String data;
@@ -24,30 +28,83 @@ class LxMarkdownBody extends StatelessWidget {
   final double baseLineHeight;
   final Color? baseColor;
   final bool selectable;
+  final bool streaming;
 
+  @override
+  State<LxMarkdownBody> createState() => _LxMarkdownBodyState();
+}
+
+class _LxMarkdownBodyState extends State<LxMarkdownBody> with SingleTickerProviderStateMixin {
   static final _gfmDoc = md.Document(
     extensionSet: md.ExtensionSet.gitHubFlavored,
     encodeHtml: false,
   );
 
+  late final AnimationController _arrivalController = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 480),
+    value: 1.0,
+  );
+  late final Animation<double> _arrivalCurve = CurvedAnimation(
+    parent: _arrivalController,
+    curve: Curves.easeOut,
+  );
+
+  int _lastLength = 0;
+  int _arrivalFromOffset = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastLength = widget.data.length;
+    _arrivalFromOffset = widget.data.length;
+  }
+
+  @override
+  void didUpdateWidget(LxMarkdownBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final nextLen = widget.data.length;
+    if (widget.streaming && nextLen > _lastLength) {
+      // 仅对本次新增尾部做淡入；已显现部分保持 1.0 不透明。
+      _arrivalFromOffset = _lastLength;
+      _arrivalController.forward(from: 0);
+    } else if (!widget.streaming) {
+      _arrivalFromOffset = nextLen;
+      _arrivalController.value = 1.0;
+    }
+    _lastLength = nextLen;
+  }
+
+  @override
+  void dispose() {
+    _arrivalController.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final trimmed = data.trim();
+    final trimmed = widget.data.trim();
     if (trimmed.isEmpty) return const SizedBox.shrink();
 
-    final nodes = _gfmDoc.parse(data);
+    final nodes = _gfmDoc.parse(widget.data);
     final colors = context.lx;
-    final textColor = baseColor ?? colors.textPrimarySoft;
+    final textColor = widget.baseColor ?? colors.textPrimarySoft;
     final bodyStyle = TextStyle(
-      fontSize: baseFontSize,
-      height: baseLineHeight,
+      fontSize: widget.baseFontSize,
+      height: widget.baseLineHeight,
       color: textColor,
+    );
+
+    final cursor = _OffsetCursor(
+      totalChars: widget.data.length,
+      arrivalFromOffset: widget.streaming ? _arrivalFromOffset : widget.data.length,
+      arrivalAnimation: _arrivalCurve,
     );
 
     final blocks = <Widget>[];
     for (var i = 0; i < nodes.length; i++) {
-      final widget = _buildBlock(context, nodes[i], bodyStyle, isFirst: i == 0);
-      if (widget != null) blocks.add(widget);
+      final w = _buildBlock(context, nodes[i], bodyStyle, cursor, isFirst: i == 0);
+      if (w != null) blocks.add(w);
     }
 
     final column = Column(
@@ -55,13 +112,14 @@ class LxMarkdownBody extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: blocks,
     );
-    return selectable ? SelectionArea(child: column) : column;
+    return widget.selectable ? SelectionArea(child: column) : column;
   }
 
   Widget? _buildBlock(
     BuildContext context,
     md.Node node,
-    TextStyle bodyStyle, {
+    TextStyle bodyStyle,
+    _OffsetCursor cursor, {
     required bool isFirst,
   }) {
     final colors = context.lx;
@@ -74,7 +132,8 @@ class LxMarkdownBody extends StatelessWidget {
         child: _RichInlineText(
           nodes: [node],
           baseStyle: bodyStyle,
-          resolveImageUrl: resolveImageUrl,
+          cursor: cursor,
+          resolveImageUrl: widget.resolveImageUrl,
         ),
       );
     }
@@ -89,14 +148,14 @@ class LxMarkdownBody extends StatelessWidget {
       case 'h5':
       case 'h6':
         final factor = switch (node.tag) {
-          'h1' => 12.0 / 7.0, // 24px
-          'h2' => 10.0 / 7.0, // 20px
-          'h3' => 1.2, // 16.8px
-          'h4' => 38.0 / 35.0, // 15.2px
+          'h1' => 12.0 / 7.0,
+          'h2' => 10.0 / 7.0,
+          'h3' => 1.2,
+          'h4' => 38.0 / 35.0,
           _ => 1.0,
         };
         final headingStyle = bodyStyle.copyWith(
-          fontSize: baseFontSize * factor,
+          fontSize: widget.baseFontSize * factor,
           height: 1.35,
           fontWeight: FontWeight.w600,
           color: colors.textPrimary,
@@ -106,13 +165,13 @@ class LxMarkdownBody extends StatelessWidget {
           child: _RichInlineText(
             nodes: node.children ?? const [],
             baseStyle: headingStyle,
-            resolveImageUrl: resolveImageUrl,
+            cursor: cursor,
+            resolveImageUrl: widget.resolveImageUrl,
           ),
         );
 
       case 'p':
         final children = node.children ?? const <md.Node>[];
-        // 单独一张图片成段落时直接以独立卡片形态渲染，避免嵌入文本行高裁剪。
         if (children.length == 1 && children.first is md.Element) {
           final only = children.first as md.Element;
           if (only.tag == 'img') {
@@ -127,7 +186,8 @@ class LxMarkdownBody extends StatelessWidget {
           child: _RichInlineText(
             nodes: children,
             baseStyle: bodyStyle,
-            resolveImageUrl: resolveImageUrl,
+            cursor: cursor,
+            resolveImageUrl: widget.resolveImageUrl,
           ),
         );
 
@@ -138,6 +198,7 @@ class LxMarkdownBody extends StatelessWidget {
             ? className.substring('language-'.length)
             : '';
         final codeText = (codeElem?.textContent ?? node.textContent).replaceFirst(RegExp(r'\n$'), '');
+        cursor.advance(codeText.length + 6);
         return Padding(
           padding: EdgeInsets.only(top: isFirst ? 0 : 12, bottom: 4),
           child: _CodeBlockCard(code: codeText, language: lang),
@@ -158,7 +219,7 @@ class LxMarkdownBody extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 for (var i = 0; i < innerNodes.length; i++)
-                  ?_buildBlock(context, innerNodes[i], innerStyle, isFirst: i == 0),
+                  ?_buildBlock(context, innerNodes[i], innerStyle, cursor, isFirst: i == 0),
               ],
             ),
           ),
@@ -183,6 +244,7 @@ class LxMarkdownBody extends StatelessWidget {
                   context,
                   items[i],
                   bodyStyle,
+                  cursor,
                   marker: ordered ? '${start + i}.' : '•',
                   topPadding: i == 0 ? 0 : 4,
                 ),
@@ -195,8 +257,9 @@ class LxMarkdownBody extends StatelessWidget {
           padding: EdgeInsets.only(top: isFirst ? 0 : 12, bottom: 4),
           child: _MarkdownTableWidget(
             table: node,
-            baseStyle: bodyStyle.copyWith(fontSize: baseFontSize * 33 / 35),
-            resolveImageUrl: resolveImageUrl,
+            baseStyle: bodyStyle.copyWith(fontSize: widget.baseFontSize * 33 / 35),
+            cursor: cursor,
+            resolveImageUrl: widget.resolveImageUrl,
           ),
         );
 
@@ -220,7 +283,8 @@ class LxMarkdownBody extends StatelessWidget {
           child: _RichInlineText(
             nodes: children,
             baseStyle: bodyStyle,
-            resolveImageUrl: resolveImageUrl,
+            cursor: cursor,
+            resolveImageUrl: widget.resolveImageUrl,
           ),
         );
     }
@@ -229,7 +293,8 @@ class LxMarkdownBody extends StatelessWidget {
   Widget _buildListItem(
     BuildContext context,
     md.Element li,
-    TextStyle bodyStyle, {
+    TextStyle bodyStyle,
+    _OffsetCursor cursor, {
     required String marker,
     required double topPadding,
   }) {
@@ -246,13 +311,14 @@ class LxMarkdownBody extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               for (var i = 0; i < children.length; i++)
-                ?_buildBlock(context, children[i], bodyStyle, isFirst: i == 0),
+                ?_buildBlock(context, children[i], bodyStyle, cursor, isFirst: i == 0),
             ],
           )
         : _RichInlineText(
             nodes: children,
             baseStyle: bodyStyle,
-            resolveImageUrl: resolveImageUrl,
+            cursor: cursor,
+            resolveImageUrl: widget.resolveImageUrl,
           );
 
     return Padding(
@@ -276,7 +342,7 @@ class LxMarkdownBody extends StatelessWidget {
   Widget _buildBlockImage(BuildContext context, md.Element img) {
     final rawSrc = img.attributes['src'] ?? '';
     if (rawSrc.isEmpty) return const SizedBox.shrink();
-    final url = resolveImageUrl?.call(rawSrc) ?? rawSrc;
+    final url = widget.resolveImageUrl?.call(rawSrc) ?? rawSrc;
     final colors = context.lx;
 
     return GestureDetector(
@@ -316,7 +382,26 @@ class LxMarkdownBody extends StatelessWidget {
   }
 }
 
-/// 围栏代码块卡片：还原桌面端 `.content-block` + 右上角语言标签/复制胶囊。
+class _OffsetCursor {
+  _OffsetCursor({
+    required this.totalChars,
+    required this.arrivalFromOffset,
+    required this.arrivalAnimation,
+  });
+
+  final int totalChars;
+  final int arrivalFromOffset;
+  final Animation<double> arrivalAnimation;
+  int offset = 0;
+
+  int advance(int length) {
+    final start = offset;
+    offset += length;
+    return start;
+  }
+}
+
+/// 围栏代码块卡片：对齐 PC `markdown.css .content-block + .block-toolbar--code`（无顶部通栏，右上角悬浮胶囊）。
 class _CodeBlockCard extends StatefulWidget {
   const _CodeBlockCard({
     required this.code,
@@ -352,55 +437,11 @@ class _CodeBlockCardState extends State<_CodeBlockCard> {
         border: Border.all(color: colors.codeBlockBorder),
       ),
       clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+      child: Stack(
         children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            color: colors.codeToolbarBg,
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  widget.language.isNotEmpty ? widget.language.toLowerCase() : 'code',
-                  style: TextStyle(
-                    fontFamily: lxMonoFontFamily,
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w500,
-                    color: colors.codeLangInk,
-                  ),
-                ),
-                GestureDetector(
-                  onTap: _copy,
-                  behavior: HitTestBehavior.opaque,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          _copied ? Icons.check_rounded : Icons.copy_rounded,
-                          size: 13,
-                          color: _copied ? colors.success : colors.codeToolbarInk,
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          _copied ? '已复制' : '复制',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: _copied ? colors.success : colors.codeToolbarInk,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+            padding: const EdgeInsets.fromLTRB(14, 30, 14, 14),
             child: Text(
               widget.code,
               style: TextStyle(
@@ -408,6 +449,56 @@ class _CodeBlockCardState extends State<_CodeBlockCard> {
                 fontSize: 13.0,
                 height: 1.55,
                 color: colors.codeText,
+              ),
+            ),
+          ),
+          Positioned(
+            top: 6,
+            right: 8,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              decoration: BoxDecoration(
+                color: colors.codeToolbarBg.withValues(alpha: 0.92),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (widget.language.isNotEmpty) ...[
+                    Text(
+                      widget.language.toLowerCase(),
+                      style: TextStyle(
+                        fontFamily: lxMonoFontFamily,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                        color: colors.codeLangInk,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  GestureDetector(
+                    onTap: _copy,
+                    behavior: HitTestBehavior.opaque,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          _copied ? Icons.check_rounded : Icons.copy_rounded,
+                          size: 12.5,
+                          color: _copied ? colors.success : colors.codeToolbarInk,
+                        ),
+                        const SizedBox(width: 3),
+                        Text(
+                          _copied ? '已复制' : '复制',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: _copied ? colors.success : colors.codeToolbarInk,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -422,11 +513,13 @@ class _MarkdownTableWidget extends StatelessWidget {
   const _MarkdownTableWidget({
     required this.table,
     required this.baseStyle,
+    required this.cursor,
     this.resolveImageUrl,
   });
 
   final md.Element table;
   final TextStyle baseStyle;
+  final _OffsetCursor cursor;
   final String Function(String src)? resolveImageUrl;
 
   @override
@@ -474,6 +567,7 @@ class _MarkdownTableWidget extends StatelessWidget {
                                     color: colors.textSecondary,
                                   )
                                 : baseStyle,
+                            cursor: cursor,
                             resolveImageUrl: resolveImageUrl,
                           )
                         : const SizedBox.shrink(),
@@ -493,16 +587,18 @@ class _TableRowData {
   final List<md.Element> cells;
 }
 
-/// 行内富文本渲染器，统一管理链接 [TapGestureRecognizer] 生命周期。
+/// 行内富文本渲染器，统一管理链接生命周期与新增尾部分片渐显。
 class _RichInlineText extends StatefulWidget {
   const _RichInlineText({
     required this.nodes,
     required this.baseStyle,
+    required this.cursor,
     this.resolveImageUrl,
   });
 
   final List<md.Node> nodes;
   final TextStyle baseStyle;
+  final _OffsetCursor cursor;
   final String Function(String src)? resolveImageUrl;
 
   @override
@@ -533,9 +629,44 @@ class _RichInlineTextState extends State<_RichInlineText> {
     await launchUrl(uri, mode: LaunchMode.externalApplication);
   }
 
-  InlineSpan _buildSpan(md.Node node, TextStyle currentStyle, LxColors colors) {
+  InlineSpan _buildTextWithArrival(
+    String text,
+    TextStyle style,
+    int spanStart,
+    double arrivalAlpha,
+    TapGestureRecognizer? recognizer,
+  ) {
+    final arrivalFrom = widget.cursor.arrivalFromOffset;
+    if (text.isEmpty || arrivalAlpha >= 0.999 || spanStart + text.length <= arrivalFrom) {
+      return TextSpan(text: text, style: style, recognizer: recognizer);
+    }
+
+    final splitIdx = (arrivalFrom - spanStart).clamp(0, text.length);
+    final baseColor = style.color ?? Colors.white;
+    final fadedStyle = style.copyWith(
+      color: baseColor.withValues(alpha: baseColor.a * arrivalAlpha),
+    );
+    if (splitIdx == 0) {
+      return TextSpan(text: text, style: fadedStyle, recognizer: recognizer);
+    }
+    return TextSpan(
+      children: [
+        TextSpan(text: text.substring(0, splitIdx), style: style, recognizer: recognizer),
+        TextSpan(text: text.substring(splitIdx), style: fadedStyle, recognizer: recognizer),
+      ],
+    );
+  }
+
+  InlineSpan _buildSpan(
+    md.Node node,
+    TextStyle currentStyle,
+    LxColors colors,
+    double arrivalAlpha, {
+    required _OffsetTracker tracker,
+  }) {
     if (node is md.Text) {
-      return TextSpan(text: node.text, style: currentStyle);
+      final start = tracker.take(node.text.length);
+      return _buildTextWithArrival(node.text, currentStyle, start, arrivalAlpha, null);
     }
     if (node is! md.Element) {
       return const TextSpan(text: '');
@@ -543,25 +674,25 @@ class _RichInlineTextState extends State<_RichInlineText> {
 
     switch (node.tag) {
       case 'strong':
+        final next = currentStyle.copyWith(fontWeight: FontWeight.w600);
         return TextSpan(
-          style: currentStyle.copyWith(fontWeight: FontWeight.w600),
-          children: _buildChildren(node.children, currentStyle.copyWith(fontWeight: FontWeight.w600), colors),
+          style: next,
+          children: _buildChildren(node.children, next, colors, arrivalAlpha, tracker: tracker),
         );
       case 'em':
+        final next = currentStyle.copyWith(fontStyle: FontStyle.italic);
         return TextSpan(
-          style: currentStyle.copyWith(fontStyle: FontStyle.italic),
-          children: _buildChildren(node.children, currentStyle.copyWith(fontStyle: FontStyle.italic), colors),
+          style: next,
+          children: _buildChildren(node.children, next, colors, arrivalAlpha, tracker: tracker),
         );
       case 'del':
+        final next = currentStyle.copyWith(decoration: TextDecoration.lineThrough);
         return TextSpan(
-          style: currentStyle.copyWith(decoration: TextDecoration.lineThrough),
-          children: _buildChildren(
-            node.children,
-            currentStyle.copyWith(decoration: TextDecoration.lineThrough),
-            colors,
-          ),
+          style: next,
+          children: _buildChildren(node.children, next, colors, arrivalAlpha, tracker: tracker),
         );
       case 'code':
+        tracker.take(node.textContent.length);
         return WidgetSpan(
           alignment: PlaceholderAlignment.middle,
           child: Container(
@@ -593,12 +724,20 @@ class _RichInlineTextState extends State<_RichInlineText> {
         );
         final children = node.children ?? const <md.Node>[];
         if (children.isEmpty) {
-          return TextSpan(text: href, style: linkStyle, recognizer: recognizer);
+          final start = tracker.take(href.length);
+          return _buildTextWithArrival(href, linkStyle, start, arrivalAlpha, recognizer);
         }
         return TextSpan(
           style: linkStyle,
           recognizer: recognizer,
-          children: _buildChildren(children, linkStyle, colors, overrideRecognizer: recognizer),
+          children: _buildChildren(
+            children,
+            linkStyle,
+            colors,
+            arrivalAlpha,
+            tracker: tracker,
+            overrideRecognizer: recognizer,
+          ),
         );
       case 'br':
         return const TextSpan(text: '\n');
@@ -629,7 +768,7 @@ class _RichInlineTextState extends State<_RichInlineText> {
         );
       default:
         return TextSpan(
-          children: _buildChildren(node.children, currentStyle, colors),
+          children: _buildChildren(node.children, currentStyle, colors, arrivalAlpha, tracker: tracker),
         );
     }
   }
@@ -637,28 +776,81 @@ class _RichInlineTextState extends State<_RichInlineText> {
   List<InlineSpan> _buildChildren(
     List<md.Node>? nodes,
     TextStyle style,
-    LxColors colors, {
+    LxColors colors,
+    double arrivalAlpha, {
+    required _OffsetTracker tracker,
     TapGestureRecognizer? overrideRecognizer,
   }) {
     if (nodes == null || nodes.isEmpty) return const [];
     return [
       for (final child in nodes)
         if (overrideRecognizer != null && child is md.Text)
-          TextSpan(text: child.text, style: style, recognizer: overrideRecognizer)
+          _buildTextWithArrival(
+            child.text,
+            style,
+            tracker.take(child.text.length),
+            arrivalAlpha,
+            overrideRecognizer,
+          )
         else
-          _buildSpan(child, style, colors),
+          _buildSpan(child, style, colors, arrivalAlpha, tracker: tracker),
     ];
   }
 
   @override
   Widget build(BuildContext context) {
-    _disposeRecognizers();
     final colors = context.lx;
-    return Text.rich(
-      TextSpan(
+    final blockStart = widget.cursor.offset;
+    final tracker = _OffsetTracker(blockStart);
+    final hasPendingArrival = widget.cursor.arrivalFromOffset < widget.cursor.totalChars;
+
+    if (!hasPendingArrival || widget.cursor.arrivalAnimation.value >= 0.999) {
+      _disposeRecognizers();
+      final tree = TextSpan(
         style: widget.baseStyle,
-        children: _buildChildren(widget.nodes, widget.baseStyle, colors),
-      ),
+        children: _buildChildren(widget.nodes, widget.baseStyle, colors, 1.0, tracker: tracker),
+      );
+      widget.cursor.offset = tracker.pos;
+      return Text.rich(tree);
+    }
+
+    // 预先计算字符跨度后在 AnimatedBuilder 内动态刷新尾段透明度，避免重复游标位移。
+    final previewTracker = _OffsetTracker(blockStart);
+    _disposeRecognizers();
+    _buildChildren(widget.nodes, widget.baseStyle, colors, 1.0, tracker: previewTracker);
+    widget.cursor.offset = previewTracker.pos;
+
+    return AnimatedBuilder(
+      animation: widget.cursor.arrivalAnimation,
+      builder: (context, _) {
+        _disposeRecognizers();
+        final t = widget.cursor.arrivalAnimation.value;
+        final alpha = 0.2 + 0.8 * t;
+        final localTracker = _OffsetTracker(blockStart);
+        return Text.rich(
+          TextSpan(
+            style: widget.baseStyle,
+            children: _buildChildren(
+              widget.nodes,
+              widget.baseStyle,
+              colors,
+              alpha,
+              tracker: localTracker,
+            ),
+          ),
+        );
+      },
     );
+  }
+}
+
+class _OffsetTracker {
+  _OffsetTracker(this.pos);
+  int pos;
+
+  int take(int len) {
+    final start = pos;
+    pos += len;
+    return start;
   }
 }

@@ -9,6 +9,7 @@ import '../services/lingxi_services.dart';
 import '../state/chat_turn_store.dart';
 import '../state/session_options.dart';
 import '../theme/lx_theme.dart';
+import '../widgets/assistant_turn_view.dart';
 import '../widgets/card_deck.dart';
 import '../widgets/lx_composer.dart';
 import '../widgets/message_bubble.dart';
@@ -612,6 +613,19 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   Widget _buildItemWidget(ChatRenderItem item) {
     final colors = context.lx;
     return switch (item) {
+      UserMessageRenderItem(:final message) => MessageBubble(
+          key: ValueKey(item.key),
+          message: message,
+          resolveImageUrl: _resolveImageUrl,
+        ),
+      AssistantTurnRenderItem() => AssistantTurnView(
+          key: ValueKey(item.key),
+          turn: item,
+          sessionId: widget.sessionId,
+          toolCallApi: widget.services.toolCallApi,
+          resolveImageUrl: _resolveImageUrl,
+          onCardDecided: () => _refresh(),
+        ),
       ToolRenderItem(:final toolCall) => ToolCallRow(
           key: ValueKey(item.key),
           toolCall: toolCall,

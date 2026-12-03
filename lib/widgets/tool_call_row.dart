@@ -153,31 +153,58 @@ class _ToolCallRowState extends State<ToolCallRow> {
             const SizedBox(height: 8),
             ConstrainedBox(
               constraints: const BoxConstraints(maxHeight: 240),
-              child: SingleChildScrollView(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (diff != null) ...[
-                      Text('改动', style: TextStyle(fontSize: 11, color: colors.textMuted)),
-                      const SizedBox(height: 4),
-                      if (diff.oversize)
-                        Text(
-                          '改动过大，已省略逐行内容',
-                          style: TextStyle(fontSize: 12, color: colors.textMuted),
-                        )
-                      else
-                        _DiffBlock(lines: diff.lines),
-                      const SizedBox(height: 8),
-                    ],
-                    if (inputText.isNotEmpty) _DetailSection(label: '入参', body: inputText),
-                    if (outputText.isNotEmpty) _DetailSection(label: '输出', body: outputText),
-                    if (errorText.isNotEmpty)
-                      _DetailSection(label: '错误', body: errorText, isError: true),
-                  ],
-                ),
+              child: ToolDetailBody(
+                diff: diff,
+                inputText: inputText,
+                outputText: outputText,
+                errorText: errorText,
               ),
             ),
           ],
+        ],
+      ),
+    );
+  }
+}
+
+/// 复用的工具详情内容区：展示行级 diff、入参、输出与错误信息。
+class ToolDetailBody extends StatelessWidget {
+  const ToolDetailBody({
+    super.key,
+    required this.diff,
+    required this.inputText,
+    required this.outputText,
+    required this.errorText,
+  });
+
+  final FileDiff? diff;
+  final String inputText;
+  final String outputText;
+  final String errorText;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.lx;
+    return SingleChildScrollView(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (diff != null) ...[
+            Text('改动', style: TextStyle(fontSize: 11, color: colors.textMuted)),
+            const SizedBox(height: 4),
+            if (diff!.oversize)
+              Text(
+                '改动过大，已省略逐行内容',
+                style: TextStyle(fontSize: 12, color: colors.textMuted),
+              )
+            else
+              _DiffBlock(lines: diff!.lines),
+            const SizedBox(height: 8),
+          ],
+          if (inputText.isNotEmpty) _DetailSection(label: '入参', body: inputText),
+          if (outputText.isNotEmpty) _DetailSection(label: '输出', body: outputText),
+          if (errorText.isNotEmpty)
+            _DetailSection(label: '错误', body: errorText, isError: true),
         ],
       ),
     );

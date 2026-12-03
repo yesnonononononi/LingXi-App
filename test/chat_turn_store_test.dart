@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lingxi_app/api/session_api.dart';
 import 'package:lingxi_app/api/sse_client.dart';
 import 'package:lingxi_app/state/chat_turn_store.dart';
+import 'package:lingxi_app/utils/tool_display.dart';
 
 RawSseEvent _ev(String name, Map<String, dynamic> data) {
   return RawSseEvent(event: name, data: data, raw: '');
@@ -16,8 +17,8 @@ void main() {
 
       store.addOptimisticUserMessage(commandId: 'cmd1', text: '查一下状态');
       expect(store.buildRenderItems().map((e) => e.runtimeType).toList(), [
-        MessageRenderItem, // 乐观用户消息
-        MessageRenderItem, // 等待占位
+        UserMessageRenderItem,
+        AssistantTurnRenderItem,
       ]);
 
       store.applySseEvent(
@@ -27,7 +28,7 @@ void main() {
         sid,
       );
 
-      // Step 1: responseId=100 的思考 + 工具准备/调用
+      // Step 1: responseId=100 的思考 + 工具调用
       store.applySseEvent(
         _ev('PARTIAL_THINKING', {
           'metaData': {'sessionId': sid, 'turnId': tid},
@@ -56,7 +57,7 @@ void main() {
           'requestIndex': 0,
           'requestId': 'call_1',
           'toolName': 'execute_command',
-          'args': '{"command":"git status"}',
+          'args': '{"command":"git status","description":"查看 git 状态"}',
         }),
         sid,
       );
@@ -72,7 +73,7 @@ void main() {
         sid,
       );
 
-      // Step 2: responseId=200 新一轮思考（绝不能把 responseId=100 的思考重复挂在底部）
+      // Step 2: responseId=200 新一轮思考 + 流式正文
       store.applySseEvent(
         _ev('PARTIAL_THINKING', {
           'metaData': {'sessionId': sid, 'turnId': tid},
@@ -95,14 +96,19 @@ void main() {
       );
 
       final midItems = store.buildRenderItems();
-      final thinkings = midItems.whereType<ThinkingRenderItem>().toList();
-      expect(thinkings.length, 2);
-      expect(thinkings[0].text, '先查仓库');
-      expect(thinkings[0].streaming, isFalse);
-      expect(thinkings[1].text, '结果出来了');
-      expect(thinkings[1].streaming, isTrue);
+      final midAssistant = midItems.whereType<AssistantTurnRenderItem>().single;
+      final midThoughts = midAssistant.processSteps.whereType<ThoughtProcessStep>().toList();
+      expect(midThoughts.length, 2);
+      expect(midThoughts[0].text, '先查仓库');
+      expect(midThoughts[0].streaming, isFalse);
+      expect(midThoughts[1].text, '结果出来了');
+      expect(midThoughts[1].streaming, isTrue);
 
-      // 终态 TURN_SNAPSHOT 携带 userMessage 并标记 isBody=true，自动替换乐观气泡并锁定顺序
+      // 未包 `args` 层的直播参数也能被 tool_meta 提取出意图。
+      final midTool = midAssistant.processSteps.whereType<ToolProcessStep>().single;
+      expect((midTool.toolCall.rawInput as Map)['args']?['description'], '查看 git 状态');
+
+      // 终态 TURN_SNAPSHOT 携带 userMessage 并标记 isBody=true
       store.applySseEvent(
         _ev('TURN_SNAPSHOT', {
           'sessionId': sid,
@@ -156,12 +162,16 @@ void main() {
       );
 
       final finalItems = store.buildRenderItems();
-      expect(finalItems.length, 5);
-      expect((finalItems[0] as MessageRenderItem).message.type, 'USER');
-      expect((finalItems[1] as ThinkingRenderItem).text, '先查仓库');
-      expect((finalItems[2] as ToolRenderItem).toolCall.id, 'call_1');
-      expect((finalItems[3] as ThinkingRenderItem).text, '结果出来了');
-      expect((finalItems[4] as MessageRenderItem).message.text, '一切正常');
+      expect(finalItems.length, 2);
+      final userItem = finalItems[0] as UserMessageRenderItem;
+      final aiItem = finalItems[1] as AssistantTurnRenderItem;
+      expect(userItem.message.text, '查一下状态');
+      expect(aiItem.processSteps.length, 3);
+      expect((aiItem.processSteps[0] as ThoughtProcessStep).text, '先查仓库');
+      expect((aiItem.processSteps[1] as ToolProcessStep).toolCall.id, 'call_1');
+      expect((aiItem.processSteps[2] as ThoughtProcessStep).text, '结果出来了');
+      expect(aiItem.bodyText, '一切正常');
+      expect(aiItem.isTerminal, isTrue);
       expect(store.runStatus, 'IDLE');
     });
 
@@ -197,7 +207,6 @@ void main() {
         sid,
       );
 
-      // 较旧的 viewVersion=9 快照到达，应被丢弃（不得用字典序误判 "9" > "10"）
       store.applySseEvent(
         _ev('TURN_SNAPSHOT', {
           'sessionId': sid,
@@ -214,12 +223,8 @@ void main() {
         }),
         sid,
       );
-      expect(
-        (store.buildRenderItems().first as MessageRenderItem).message.text,
-        'hi',
-      );
+      expect((store.buildRenderItems().first as UserMessageRenderItem).message.text, 'hi');
 
-      // 同版本 viewVersion=10 的 BLOCK_UPSERT 仍需生效，把工具更新为 COMPLETED
       store.applySseEvent(
         _ev('BLOCK_UPSERT', {
           'sessionId': sid,
@@ -245,16 +250,26 @@ void main() {
         }),
         sid,
       );
-      final tool = store.buildRenderItems().whereType<ToolRenderItem>().single.toolCall;
+      final ai = store.buildRenderItems().whereType<AssistantTurnRenderItem>().single;
+      final tool = ai.processSteps.whereType<ToolProcessStep>().single.toolCall;
       expect(tool.status, 'completed');
     });
 
-    test('后置非正文块(如 wiki 沉淀)不抢占 isBody=true 正式回复的末尾位置', () {
+    test('后置非正文块留在 processSteps 且 isBody=true 正文保持独立正文位并透传 turns 元信息', () {
       final store = ChatTurnStore();
       store.applyMessagePage(
         SessionMessagePageVO.fromJson({
           'records': [],
           'hasMore': false,
+          'turns': {
+            '9': {
+              'turnId': '9',
+              'status': 'COMPLETED',
+              'totalTokens': 1540,
+              'elapsedMs': 4200,
+              'startedAt': '2026-12-03T10:00:00Z',
+            },
+          },
           'turnViews': {
             '9': {
               'sessionId': '1',
@@ -315,13 +330,16 @@ void main() {
       );
 
       final items = store.buildRenderItems();
-      // 验证 turn 9 在 turn 10 之前（数值 9 < 10），且 turn 9 末尾是「正式回答」
-      expect((items[0] as MessageRenderItem).message.text, '问题1');
-      expect((items[1] as ToolRenderItem).toolCall.toolName, 'write_wiki');
-      expect((items[2] as MessageRenderItem).message.text, '已顺手记入 wiki');
-      expect((items[3] as MessageRenderItem).message.text, '正式回答');
-      expect((items[4] as MessageRenderItem).message.text, '问题2');
-      expect((items[5] as MessageRenderItem).message.text, '第二轮回答');
+      expect(items.length, 4);
+      final ai1 = items[1] as AssistantTurnRenderItem;
+      expect(ai1.bodyText, '正式回答');
+      expect(ai1.processSteps.length, 2);
+      expect((ai1.processSteps[0] as ToolProcessStep).toolCall.toolName, 'write_wiki');
+      expect((ai1.processSteps[1] as TextProcessStep).text, '已顺手记入 wiki');
+      expect(ai1.turnMeta?.totalTokens, 1540);
+      expect(ai1.turnMeta?.elapsedMs, 4200);
+      expect((items[2] as UserMessageRenderItem).message.text, '问题2');
+      expect((items[3] as AssistantTurnRenderItem).bodyText, '第二轮回答');
     });
 
     test('严格按 sessionId 过滤，忽略子会话 SSE 事件', () {
