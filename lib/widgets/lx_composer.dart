@@ -596,34 +596,36 @@ class _LxComposerState extends State<LxComposer> {
                   ),
                 ),
 
-                const Spacer(),
-
                 // 右侧工具组：模型选择 + 主行动圆形按钮（发送/停止/继续）
-                Flexible(
-                  child: _ToolbarButton(
-                    onTap: _openModelSheet,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Flexible(
-                          child: Text(
-                            opts.modelLabel.isNotEmpty ? opts.modelLabel : '默认模型',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w500,
-                              color: colors.textSecondary,
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: _ToolbarButton(
+                      onTap: _openModelSheet,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              opts.modelLabel.isNotEmpty ? opts.modelLabel : '默认模型',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                                color: colors.textSecondary,
+                              ),
                             ),
                           ),
-                        ),
-                        const SizedBox(width: 2),
-                        Icon(
-                          Icons.keyboard_arrow_down_rounded,
-                          size: 14,
-                          color: colors.textMuted,
-                        ),
-                      ],
+                          const SizedBox(width: 2),
+                          Icon(
+                            Icons.keyboard_arrow_down_rounded,
+                            size: 14,
+                            color: colors.textMuted,
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),

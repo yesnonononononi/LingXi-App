@@ -143,13 +143,43 @@ class SessionSseClient {
   Timer? _retryTimer;
   Timer? _watchdogTimer;
   bool _disposed = false;
+  bool _ready = false;
   bool _everReady = false;
   int _attempts = 0;
   int _generation = 0;
   DateTime _lastFrameAt = DateTime.now();
   StreamHealthState _health = StreamHealthState.idle;
+  final List<Completer<bool>> _readyWaiters = [];
 
   StreamHealthState get health => _health;
+  bool get isReady => _ready;
+
+  /// 等待本次连接收到 `READY` 就绪握手；超时、断线或失败返回 `false`。
+  Future<bool> waitUntilReady(Duration timeout) {
+    if (_disposed || _health == StreamHealthState.failed) {
+      return Future.value(false);
+    }
+    if (_ready) return Future.value(true);
+
+    final completer = Completer<bool>();
+    _readyWaiters.add(completer);
+    final timer = Timer(timeout, () {
+      if (!completer.isCompleted) {
+        _readyWaiters.remove(completer);
+        completer.complete(false);
+      }
+    });
+    return completer.future.whenComplete(timer.cancel);
+  }
+
+  void _flushWaiters(bool ready) {
+    if (_readyWaiters.isEmpty) return;
+    final snapshot = List<Completer<bool>>.of(_readyWaiters);
+    _readyWaiters.clear();
+    for (final c in snapshot) {
+      if (!c.isCompleted) c.complete(ready);
+    }
+  }
 
   void start() {
     if (_disposed) return;
@@ -162,6 +192,8 @@ class SessionSseClient {
     _retryTimer?.cancel();
     _retryTimer = null;
     _attempts = 0;
+    _ready = false;
+    _flushWaiters(false);
     _closeActiveClient();
     _connect();
   }
@@ -169,6 +201,8 @@ class SessionSseClient {
   void close() {
     _disposed = true;
     _generation += 1;
+    _ready = false;
+    _flushWaiters(false);
     _retryTimer?.cancel();
     _retryTimer = null;
     _watchdogTimer?.cancel();
@@ -202,11 +236,14 @@ class SessionSseClient {
     if (_disposed) return;
     final config = configStore.config;
     if (config == null || sessionId.isEmpty) {
+      _ready = false;
+      _flushWaiters(false);
       _setHealth(StreamHealthState.failed);
       return;
     }
 
     final generation = ++_generation;
+    _ready = false;
     _setHealth(_attempts == 0 ? StreamHealthState.connecting : StreamHealthState.reconnecting);
 
     final client = http.Client();
@@ -228,6 +265,8 @@ class SessionSseClient {
 
       if (response.statusCode == 401) {
         await configStore.clearConfig();
+        _ready = false;
+        _flushWaiters(false);
         _setHealth(StreamHealthState.failed);
         await onUnauthorized?.call();
         return;
@@ -247,9 +286,11 @@ class SessionSseClient {
 
           if (rawEvent.event == sseSignalReady) {
             final wasReadyBefore = _everReady;
+            _ready = true;
             _everReady = true;
             _attempts = 0;
             _setHealth(StreamHealthState.ready);
+            _flushWaiters(true);
             if (wasReadyBefore) {
               onResubscribed?.call();
             }
@@ -281,6 +322,8 @@ class SessionSseClient {
 
   void _scheduleRetry(int generation) {
     if (_disposed || generation != _generation) return;
+    _ready = false;
+    _flushWaiters(false);
     _watchdogTimer?.cancel();
     _watchdogTimer = null;
 

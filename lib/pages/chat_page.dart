@@ -4,12 +4,11 @@ import 'package:image_picker/image_picker.dart';
 import '../api/agent_api.dart';
 import '../api/http_client.dart';
 import '../api/options_api.dart';
-import '../api/session_api.dart';
 import '../api/sse_client.dart';
 import '../services/lingxi_services.dart';
+import '../state/chat_turn_store.dart';
 import '../state/session_options.dart';
 import '../theme/lx_theme.dart';
-import '../utils/tool_call_card.dart';
 import '../widgets/card_deck.dart';
 import '../widgets/lx_composer.dart';
 import '../widgets/message_bubble.dart';
@@ -17,39 +16,9 @@ import '../widgets/thinking_block.dart';
 import '../widgets/tool_call_row.dart';
 import 'pair_page.dart';
 
-sealed class _RenderItem {
-  const _RenderItem(this.key);
-  final String key;
-}
-
-class _ToolRenderItem extends _RenderItem {
-  const _ToolRenderItem(super.key, this.toolCall);
-  final ToolCallVO toolCall;
-}
-
-class _CardsRenderItem extends _RenderItem {
-  const _CardsRenderItem(super.key, this.cards);
-  final List<PromptCard> cards;
-}
-
-class _NoticeRenderItem extends _RenderItem {
-  const _NoticeRenderItem(super.key, this.text);
-  final String text;
-}
-
-class _ThinkingRenderItem extends _RenderItem {
-  const _ThinkingRenderItem(super.key, this.text, {this.streaming = false});
-  final String text;
-  final bool streaming;
-}
-
-class _MessageRenderItem extends _RenderItem {
-  const _MessageRenderItem(super.key, this.message);
-  final SessionMessageVO message;
-}
-
 /// 聊天主页面：
 /// - 原生 SSE (`GET /a/completion/{sessionId}/events`) 实时流式推送；
+/// - 由 [ChatTurnStore] 统一承接历史 `turnViews` 与实时 `TURN_SNAPSHOT` / `BLOCK_UPSERT` / 流式帧；
 /// - `ListView.builder(reverse: true)` 天然保持初始位置在底部；
 /// - PC 风格输入卡片、7 项遥控选项、审批/多选叠卡、工具调用折叠与行级 diff。
 class ChatPage extends StatefulWidget {
@@ -70,15 +39,14 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   final TextEditingController _inputController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   final ImagePicker _imagePicker = ImagePicker();
+  final ChatTurnStore _store = ChatTurnStore();
   late final SessionOptionsController _options;
 
   SessionSseClient? _sseClient;
   StreamHealthState _streamHealth = StreamHealthState.idle;
 
-  List<SessionMessageVO> _messages = const [];
   String _sessionName = '';
   String? _workspaceId;
-  String _runStatus = 'IDLE';
 
   bool _loading = true;
   bool _loadingOlder = false;
@@ -92,9 +60,6 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   final List<ComposerAttachment> _attachments = [];
 
-  // SSE 流式增量缓冲（在后端落库追平前实时展示在底部）。
-  String _liveThinking = '';
-  String _liveText = '';
   Timer? _reconcileTimer;
   Timer? _fallbackPollTimer;
   bool _refreshInFlight = false;
@@ -185,62 +150,26 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   }
 
   void _handleSseEvent(RawSseEvent raw) {
-    final data = raw.data;
-    final meta = data?['metaData'];
-    final eventSessionId = meta is Map ? meta['sessionId']?.toString() : null;
-    if (eventSessionId != null && eventSessionId.isNotEmpty && eventSessionId != widget.sessionId) {
+    if (raw.event == 'SESSION_RENAMED') {
+      final newName = raw.data?['name']?.toString();
+      final eventSid = raw.data?['sessionId']?.toString();
+      if (newName != null &&
+          newName.isNotEmpty &&
+          (eventSid == null || eventSid == widget.sessionId)) {
+        setState(() => _sessionName = newName);
+      }
       return;
     }
 
-    switch (raw.event) {
-      case 'EXECUTION_STARTED':
-      case 'EXECUTION_RESUME':
-        setState(() {
-          _runStatus = 'RUNNING';
-          _liveThinking = '';
-          _liveText = '';
-        });
-      case 'PARTIAL_THINKING':
-        final delta = data?['content']?.toString() ?? '';
-        if (delta.isNotEmpty) {
-          setState(() {
-            _runStatus = 'RUNNING';
-            _liveThinking += delta;
-          });
-        }
-      case 'PARTIAL_TEXT':
-        final delta = data?['content']?.toString() ?? '';
-        if (delta.isNotEmpty) {
-          setState(() {
-            _runStatus = 'RUNNING';
-            _liveText += delta;
-          });
-        }
-      case 'COMPLETE_TEXT':
-        final full = data?['content']?.toString() ?? '';
-        if (full.isNotEmpty) {
-          setState(() => _liveText = full);
-        }
-      case 'AI_MESSAGE':
-        final thinking = data?['thinking']?.toString();
-        final text = data?['text']?.toString();
-        setState(() {
-          if (thinking != null && thinking.isNotEmpty) _liveThinking = thinking;
-          if (text != null && text.isNotEmpty) _liveText = text;
-        });
-        _scheduleReconcile();
-      case 'TOOL_CALL_PREPARE':
-      case 'TOOL_CALL':
-      case 'TOOL_COMPLETED':
-        _scheduleReconcile();
-      case 'EXECUTION_SUSPENDED':
-        setState(() => _runStatus = 'SUSPENDED');
-        _scheduleReconcile();
-      case 'EXECUTION_COMPLETED':
-      case 'EXECUTION_FAILED':
-      case 'EXECUTION_CANCELLED':
-        setState(() => _runStatus = 'IDLE');
-        _scheduleReconcile();
+    late SseApplyEffect effect;
+    setState(() {
+      effect = _store.applySseEvent(raw, widget.sessionId);
+    });
+    if (effect.shouldReconcile) {
+      _scheduleReconcile();
+    }
+    if (effect.errorMessage != null && effect.errorMessage!.isNotEmpty) {
+      _showToast(effect.errorMessage!);
     }
   }
 
@@ -276,50 +205,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     }
   }
 
-  int _toMillis(Object? raw) {
-    if (raw == null) return 0;
-    if (raw is num) return raw.toInt();
-    return DateTime.tryParse(raw.toString())?.millisecondsSinceEpoch ?? 0;
-  }
-
-  List<SessionMessageVO> _sortAscending(List<SessionMessageVO> list) {
-    final copy = [...list];
-    copy.sort((a, b) {
-      final ta = _toMillis(a.createTime);
-      final tb = _toMillis(b.createTime);
-      if (ta != tb) return ta.compareTo(tb);
-      return (a.id ?? '').compareTo(b.id ?? '');
-    });
-    return copy;
-  }
-
-  String _messageKey(SessionMessageVO msg) {
-    if (msg.id != null && msg.id!.isNotEmpty) return msg.id!;
-    return '${msg.type ?? ''}:${msg.turnId ?? ''}:${msg.createTime ?? ''}';
-  }
-
-  List<SessionMessageVO> _mergeMessages(
-    List<SessionMessageVO> current,
-    List<SessionMessageVO> incoming,
-  ) {
-    final byId = <String, SessionMessageVO>{};
-    for (final msg in current) {
-      // 乐观占位气泡在权威历史返回后被替换清理。
-      if (msg.id != null && msg.id!.startsWith('optimistic-')) continue;
-      byId[_messageKey(msg)] = msg;
-    }
-    for (final msg in incoming) {
-      byId[_messageKey(msg)] = msg;
-    }
-    return _sortAscending(byId.values.toList());
-  }
-
   Future<void> _refresh({bool anchor = false}) async {
     if (_refreshInFlight) return;
     _refreshInFlight = true;
     try {
       final page = await widget.services.sessionApi.listMessages(widget.sessionId, size: 40);
-      final incoming = _sortAscending(page.records);
       final session = await widget.services.sessionApi.findSession(widget.sessionId).catchError((_) => null);
 
       if (!mounted) return;
@@ -328,16 +218,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           _olderCursor = page.nextCursor;
           _hasMore = page.hasMore;
         }
-        _messages = _mergeMessages(_messages, incoming);
+        _store.applyMessagePage(page);
         if (session != null) {
-          if (session.runStatus != null) _runStatus = session.runStatus!;
+          if (session.runStatus != null) _store.setRunStatus(session.runStatus!);
           if (session.name != null) _sessionName = session.name!;
           if (session.workspaceId != null) _workspaceId = session.workspaceId;
-        }
-        // 终态或挂起态已拿回权威消息，清理实时增量缓冲避免重复渲染。
-        if (_runStatus != 'RUNNING') {
-          _liveThinking = '';
-          _liveText = '';
         }
       });
 
@@ -369,7 +254,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       setState(() {
         _olderCursor = page.nextCursor;
         _hasMore = page.hasMore;
-        _messages = _mergeMessages(_messages, page.records);
+        _store.applyMessagePage(page);
       });
     } catch (error) {
       if (mounted) _showToast(describeError(error));
@@ -423,29 +308,23 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     final commandId = newCommandId();
     final fullInput = _composeInput(raw);
     final imageUrls = _attachments.map((a) => a.url).toList();
-    final wasIdle = _runStatus != 'RUNNING';
+    final wasIdle = _store.runStatus != 'RUNNING';
 
     setState(() {
       _sending = true;
       if (wasIdle) {
-        _messages = [
-          ..._messages,
-          SessionMessageVO(
-            id: 'optimistic-$commandId',
-            type: 'USER',
-            text: fullInput,
-            imageUrls: imageUrls,
-            createTime: DateTime.now().millisecondsSinceEpoch,
-          ),
-        ];
-        _runStatus = 'RUNNING';
-        _liveThinking = '';
-        _liveText = '';
+        _store.addOptimisticUserMessage(
+          commandId: commandId,
+          text: fullInput,
+          imageUrls: imageUrls,
+        );
       }
     });
     _scrollToBottom();
 
     try {
+      // 确保 SSE 已完成 READY 握手再发命令，避免首帧事件在入桶前丢失。
+      await _sseClient?.waitUntilReady(const Duration(seconds: 3));
       final receipt = await widget.services.agentApi.acceptCommand(
         sessionId: widget.sessionId,
         input: fullInput,
@@ -466,7 +345,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     } catch (error) {
       if (!mounted) return;
       setState(() {
-        _messages = _messages.where((m) => m.id != 'optimistic-$commandId').toList();
+        _store.removeOptimisticUserMessage(commandId);
+        if (wasIdle) _store.setRunStatus('IDLE');
       });
       _showToast(describeError(error));
     } finally {
@@ -517,76 +397,6 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     }
   }
 
-  List<_RenderItem> _buildRenderItems() {
-    final items = <_RenderItem>[];
-    final decks = <String, List<PromptCard>>{};
-
-    for (final msg in _messages) {
-      final key = _messageKey(msg);
-
-      if (msg.type == 'SYSTEM' || msg.type == 'ERROR') {
-        if (msg.text != null && msg.text!.isNotEmpty) {
-          items.add(_NoticeRenderItem(key, msg.text!));
-        }
-        continue;
-      }
-
-      if (msg.type == 'TOOL') {
-        final tc = msg.toolCall;
-        if (tc == null) continue;
-        if (tc.type == 'PROMISE') {
-          final card = toPromptCard(tc);
-          final groupKey = '${msg.turnId ?? key}:${card.kind.wire}:${card.pending}';
-          final existing = decks[groupKey];
-          if (existing != null) {
-            existing.add(card);
-          } else {
-            final group = [card];
-            decks[groupKey] = group;
-            items.add(_CardsRenderItem(key, group));
-          }
-        } else {
-          items.add(_ToolRenderItem(key, tc));
-        }
-        continue;
-      }
-
-      if (msg.type == 'AI') {
-        final thinking = msg.thinking?.trim() ?? '';
-        if (thinking.isNotEmpty) {
-          items.add(_ThinkingRenderItem('$key:think', thinking));
-        }
-        if ((msg.text?.trim().isEmpty ?? true) && msg.imageUrls.isEmpty) {
-          continue;
-        }
-      }
-
-      items.add(_MessageRenderItem(key, msg));
-    }
-
-    // 实时流式增量层：当处于 RUNNING 且 SSE 已收到增量但 DB 还未同步到最新轮次文本时显示在底部。
-    if (_runStatus == 'RUNNING') {
-      if (_liveThinking.trim().isNotEmpty) {
-        items.add(_ThinkingRenderItem('live:think', _liveThinking, streaming: true));
-      }
-      if (_liveText.isNotEmpty || _liveThinking.isEmpty) {
-        items.add(
-          _MessageRenderItem(
-            'live:ai',
-            SessionMessageVO(
-              id: 'live:ai',
-              type: 'AI',
-              text: _liveText,
-              isStreaming: true,
-            ),
-          ),
-        );
-      }
-    }
-
-    return items;
-  }
-
   String _resolveImageUrl(String src) {
     return widget.services.httpClient.absoluteUrl(src, withToken: true);
   }
@@ -607,14 +417,14 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final colors = context.lx;
-    final running = _runStatus == 'RUNNING';
-    final suspended = _runStatus == 'SUSPENDED';
+    final running = _store.runStatus == 'RUNNING';
+    final suspended = _store.runStatus == 'SUSPENDED';
 
     return ListenableBuilder(
       listenable: _options,
       builder: (context, _) {
         final workspaceName = _options.workspaceLabel(_workspaceId);
-        final rendered = _buildRenderItems();
+        final rendered = _store.buildRenderItems();
 
         return Scaffold(
           appBar: AppBar(
@@ -799,14 +609,14 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildItemWidget(_RenderItem item) {
+  Widget _buildItemWidget(ChatRenderItem item) {
     final colors = context.lx;
     return switch (item) {
-      _ToolRenderItem(:final toolCall) => ToolCallRow(
+      ToolRenderItem(:final toolCall) => ToolCallRow(
           key: ValueKey(item.key),
           toolCall: toolCall,
         ),
-      _CardsRenderItem(:final cards) => CardDeck(
+      CardsRenderItem(:final cards) => CardDeck(
           key: ValueKey(item.key),
           cards: cards,
           toolCallApi: widget.services.toolCallApi,
@@ -814,7 +624,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           resolveImageUrl: _resolveImageUrl,
           onDecided: () => _refresh(),
         ),
-      _NoticeRenderItem(:final text) => Container(
+      NoticeRenderItem(:final text) => Container(
           key: ValueKey(item.key),
           margin: const EdgeInsets.only(bottom: 12),
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -828,12 +638,12 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             style: TextStyle(fontSize: 12.5, color: colors.textMuted),
           ),
         ),
-      _ThinkingRenderItem(:final text, :final streaming) => ThinkingBlock(
+      ThinkingRenderItem(:final text, :final streaming) => ThinkingBlock(
           key: ValueKey(item.key),
           text: text,
           streaming: streaming,
         ),
-      _MessageRenderItem(:final message) => MessageBubble(
+      MessageRenderItem(:final message) => MessageBubble(
           key: ValueKey(item.key),
           message: message,
           resolveImageUrl: _resolveImageUrl,

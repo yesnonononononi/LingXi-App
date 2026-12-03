@@ -131,26 +131,202 @@ class SessionMessageVO {
   }
 }
 
+class ChatBlockVO {
+  const ChatBlockVO({
+    required this.blockId,
+    required this.type,
+    this.responseId,
+    required this.order,
+    required this.status,
+    this.text,
+    this.isBody,
+    this.imageUrls = const [],
+    this.toolCallId,
+    this.toolName,
+    this.arguments,
+    this.output,
+    this.version,
+    this.plusLines,
+    this.minusLines,
+    this.oldStartLine,
+    this.oldEndLine,
+    this.newStartLine,
+    this.newEndLine,
+    this.fileRecordId,
+    this.executionId,
+    this.exitCode,
+    this.truncated,
+  });
+
+  final String blockId;
+  final String type;
+  final String? responseId;
+  final int order;
+  final String status;
+  final String? text;
+  final bool? isBody;
+  final List<String> imageUrls;
+  final String? toolCallId;
+  final String? toolName;
+  final String? arguments;
+  final String? output;
+  final String? version;
+  final int? plusLines;
+  final int? minusLines;
+  final int? oldStartLine;
+  final int? oldEndLine;
+  final int? newStartLine;
+  final int? newEndLine;
+  final String? fileRecordId;
+  final String? executionId;
+  final int? exitCode;
+  final bool? truncated;
+
+  factory ChatBlockVO.fromJson(Map<String, dynamic> json) {
+    final rawUrls = json['imageUrls'];
+    final urls = rawUrls is List
+        ? rawUrls.map((e) => e?.toString() ?? '').where((e) => e.isNotEmpty).toList()
+        : const <String>[];
+    int? asInt(Object? v) => v is num ? v.toInt() : int.tryParse(v?.toString() ?? '');
+    return ChatBlockVO(
+      blockId: json['blockId']?.toString() ?? '',
+      type: json['type']?.toString() ?? 'TEXT',
+      responseId: json['responseId']?.toString(),
+      order: asInt(json['order']) ?? 0,
+      status: json['status']?.toString() ?? 'COMPLETE',
+      text: json['text']?.toString(),
+      isBody: json['isBody'] is bool ? json['isBody'] as bool : null,
+      imageUrls: urls,
+      toolCallId: json['toolCallId']?.toString(),
+      toolName: json['toolName']?.toString(),
+      arguments: json['arguments']?.toString(),
+      output: json['output']?.toString(),
+      version: json['version']?.toString(),
+      plusLines: asInt(json['plusLines']),
+      minusLines: asInt(json['minusLines']),
+      oldStartLine: asInt(json['oldStartLine']),
+      oldEndLine: asInt(json['oldEndLine']),
+      newStartLine: asInt(json['newStartLine']),
+      newEndLine: asInt(json['newEndLine']),
+      fileRecordId: json['fileRecordId']?.toString(),
+      executionId: json['executionId']?.toString(),
+      exitCode: asInt(json['exitCode']),
+      truncated: json['truncated'] is bool ? json['truncated'] as bool : null,
+    );
+  }
+}
+
+class ResumeSupplementVO {
+  const ResumeSupplementVO({
+    required this.messageId,
+    required this.text,
+    this.createdAt,
+  });
+
+  final String messageId;
+  final String text;
+  final Object? createdAt;
+
+  factory ResumeSupplementVO.fromJson(Map<String, dynamic> json) {
+    return ResumeSupplementVO(
+      messageId: json['messageId']?.toString() ?? '',
+      text: json['text']?.toString() ?? '',
+      createdAt: json['createdAt'],
+    );
+  }
+}
+
+class TurnViewVO {
+  const TurnViewVO({
+    required this.sessionId,
+    required this.turnId,
+    required this.status,
+    required this.viewVersion,
+    this.userMessage,
+    this.userMessageId,
+    this.userImageUrls = const [],
+    this.resumeSupplements = const [],
+    this.blocks = const [],
+    this.submitMode,
+  });
+
+  final String sessionId;
+  final String turnId;
+  final String status;
+  final String viewVersion;
+  final String? userMessage;
+  final String? userMessageId;
+  final List<String> userImageUrls;
+  final List<ResumeSupplementVO> resumeSupplements;
+  final List<ChatBlockVO> blocks;
+  final String? submitMode;
+
+  factory TurnViewVO.fromJson(Map<String, dynamic> json) {
+    final rawUrls = json['userImageUrls'];
+    final urls = rawUrls is List
+        ? rawUrls.map((e) => e?.toString() ?? '').where((e) => e.isNotEmpty).toList()
+        : const <String>[];
+    final rawSupps = json['resumeSupplements'];
+    final supps = rawSupps is List
+        ? rawSupps
+            .whereType<Map>()
+            .map((e) => ResumeSupplementVO.fromJson(Map<String, dynamic>.from(e)))
+            .toList()
+        : const <ResumeSupplementVO>[];
+    final rawBlocks = json['blocks'];
+    final parsedBlocks = rawBlocks is List
+        ? rawBlocks
+            .whereType<Map>()
+            .map((e) => ChatBlockVO.fromJson(Map<String, dynamic>.from(e)))
+            .toList()
+        : const <ChatBlockVO>[];
+    return TurnViewVO(
+      sessionId: json['sessionId']?.toString() ?? '',
+      turnId: json['turnId']?.toString() ?? '',
+      status: json['status']?.toString() ?? '',
+      viewVersion: json['viewVersion']?.toString() ?? '0',
+      userMessage: json['userMessage']?.toString(),
+      userMessageId: json['userMessageId']?.toString(),
+      userImageUrls: urls,
+      resumeSupplements: supps,
+      blocks: parsedBlocks,
+      submitMode: json['submitMode']?.toString(),
+    );
+  }
+}
+
 class SessionMessagePageVO {
   const SessionMessagePageVO({
     required this.records,
     this.nextCursor,
     required this.hasMore,
+    this.turnViews = const {},
   });
 
   final List<SessionMessageVO> records;
   final String? nextCursor;
   final bool hasMore;
+  final Map<String, TurnViewVO> turnViews;
 
   factory SessionMessagePageVO.fromJson(Map<String, dynamic>? json) {
     final list = (json?['records'] as List? ?? [])
         .whereType<Map>()
         .map((item) => SessionMessageVO.fromJson(Map<String, dynamic>.from(item)))
         .toList();
+    final rawTurnViews = json?['turnViews'];
+    final parsedViews = <String, TurnViewVO>{};
+    if (rawTurnViews is Map) {
+      rawTurnViews.forEach((key, value) {
+        if (value is Map) {
+          parsedViews[key.toString()] = TurnViewVO.fromJson(Map<String, dynamic>.from(value));
+        }
+      });
+    }
     return SessionMessagePageVO(
       records: list,
       nextCursor: json?['nextCursor']?.toString(),
       hasMore: json?['hasMore'] == true,
+      turnViews: parsedViews,
     );
   }
 }

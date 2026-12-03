@@ -49,6 +49,7 @@ class _ToolCallRowState extends State<ToolCallRow> {
       'completed' => colors.success,
       'in_progress' => colors.accent,
       'pending' => colors.warning,
+      'failed' || 'rejected' || 'timed_out' || 'cancelled' => colors.danger,
       _ => colors.textMuted,
     };
 
