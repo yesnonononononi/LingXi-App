@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'tool_call_card.dart';
 import 'tool_meta.dart';
 
@@ -55,7 +57,17 @@ String resolveToolRenderName(String? toolName) {
   return trimmed;
 }
 
-/// 清理工具展示路径中的冗余引号与反斜杠规范化。
+/// 提取路径最后一段文件名（对齐 PC `extractLastSegment`）。
+String extractLastSegment(String? path) {
+  if (path == null) return '';
+  final cleaned = cleanDisplayPath(path);
+  if (cleaned.isEmpty) return '';
+  final normalized = cleaned.replaceAll('\\', '/');
+  final parts = normalized.split('/').where((s) => s.isNotEmpty).toList();
+  return parts.isEmpty ? cleaned : parts.last;
+}
+
+/// 清理工具展示路径中的冗余引号与首尾空白。
 String cleanDisplayPath(String raw) {
   final s = raw.trim();
   if (s.length >= 2 &&
@@ -69,6 +81,10 @@ bool _isReadFileTool(String? toolName) => toolName == 'read_file' || toolName ==
 
 bool _isFileMutationTool(String? toolName) =>
     toolName == 'edit_file' || toolName == 'write_file' || toolName == 'delete_file';
+
+/// 判断工具目标是否为需要提炼文件名并用 Tooltip 展示全路径的文件路径工具。
+bool isFilePathTool(String? toolName) =>
+    _isReadFileTool(toolName) || _isFileMutationTool(toolName);
 
 /// 对齐 PC 端 `canExpandToolRow`：读文件无需展开；编辑工具未终结前不展开半截 diff。
 bool canExpandToolRow(String? toolName, String? status) {
@@ -373,11 +389,7 @@ class _SegmentSummary {
   final ProcessTimelineStep? latest;
 }
 
-String _basename(String path) {
-  final normalized = cleanDisplayPath(path);
-  final parts = normalized.split(RegExp(r'[/\\]')).where((e) => e.isNotEmpty).toList();
-  return parts.isEmpty ? normalized : parts.last;
-}
+String _basename(String path) => extractLastSegment(path);
 
 _SegmentSummary _summarizeSegment(List<ProcessTimelineStep> items) {
   final toolNames = <String>[];
@@ -502,4 +514,98 @@ String formatTokenCount(int? tokens) {
   if (tokens == null || tokens <= 0) return '';
   if (tokens < 1000) return '$tokens';
   return '${(tokens / 1000.0).toStringAsFixed(1)}k';
+}
+
+final RegExp _truncationMarkRe = RegExp(r'\[OUTPUT_TRUNCATED\]');
+final RegExp _exitCodeSuffixRe = RegExp(r'\s*Exiting code\s*:\s*(-?\d+)\s*$');
+
+/// 终端工具执行结果视图模型（对齐 PC `CommandOutputResult.vue` + `toolResultPayload.ts`）。
+class CommandResultView {
+  const CommandResultView({
+    this.isBackground = false,
+    this.taskId = '',
+    this.backgroundMessage = '',
+    this.stdout = '',
+    this.exitCode,
+    this.truncated = false,
+    this.error = '',
+  });
+
+  final bool isBackground;
+  final String taskId;
+  final String backgroundMessage;
+  final String stdout;
+  final int? exitCode;
+  final bool truncated;
+  final String error;
+}
+
+/// 解析终端工具执行结果，剥离外层 JSON 信封与尾部 `Exiting code :N`。
+CommandResultView parseCommandResult({
+  required Map<String, dynamic>? rawOutput,
+  required Object? metaData,
+  required String? unavailableReason,
+  int maxChars = 8000,
+}) {
+  final errReason = (unavailableReason ?? '').trim();
+  if (rawOutput == null) {
+    return CommandResultView(error: errReason);
+  }
+
+  final taskId = (rawOutput['taskId'] ?? '').toString().trim();
+  if (taskId.isNotEmpty) {
+    final bgMsg = (rawOutput['message'] ?? '').toString().trim();
+    return CommandResultView(
+      isBackground: true,
+      taskId: taskId,
+      backgroundMessage: bgMsg.isEmpty ? '已转入后台执行' : bgMsg,
+      error: errReason,
+    );
+  }
+
+  String rawStdout = '';
+  if (rawOutput.containsKey('output') || rawOutput.containsKey('stdout')) {
+    rawStdout = (rawOutput['output'] ?? rawOutput['stdout'] ?? '').toString();
+  } else if (rawOutput.isNotEmpty) {
+    rawStdout = const JsonEncoder.withIndent('  ').convert(rawOutput);
+  }
+
+  Map<String, dynamic>? cmdMeta;
+  if (metaData is Map) {
+    final inner = metaData['_meta'] is Map
+        ? (metaData['_meta'] as Map)['commandOutput']
+        : metaData['commandOutput'];
+    if (inner is Map) {
+      cmdMeta = inner.map((k, v) => MapEntry(k.toString(), v));
+    }
+  }
+
+  int? exitCode;
+  final metaExitCode = cmdMeta?['exitCode'];
+  if (metaExitCode is num) {
+    exitCode = metaExitCode.toInt();
+  } else {
+    final m = _exitCodeSuffixRe.firstMatch(rawStdout);
+    if (m != null) {
+      exitCode = int.tryParse(m.group(1) ?? '');
+    }
+  }
+
+  var truncated = cmdMeta?['truncated'] == true || _truncationMarkRe.hasMatch(rawStdout);
+  var stdout = rawStdout.replaceFirst(_exitCodeSuffixRe, '');
+  if (stdout.length > maxChars) {
+    final total = stdout.length;
+    stdout = '${stdout.substring(0, maxChars)}\n…（已截断，完整共 $total 字符）';
+    truncated = true;
+  }
+
+  final outputErr = (rawOutput['error'] ?? '').toString().trim();
+  final combinedErr = errReason.isNotEmpty ? errReason : outputErr;
+
+  return CommandResultView(
+    stdout: stdout,
+    exitCode: exitCode,
+    truncated: truncated,
+    error: combinedErr,
+  );
 }

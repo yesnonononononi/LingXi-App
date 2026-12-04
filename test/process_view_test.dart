@@ -75,5 +75,61 @@ void main() {
       expect(formatTokenCount(850), '850');
       expect(formatTokenCount(1540), '1.5k');
     });
+
+    test('文件路径工具识别与文件名提取', () {
+      expect(isFilePathTool('read_file'), isTrue);
+      expect(isFilePathTool('edit_file'), isTrue);
+      expect(isFilePathTool('write_file'), isTrue);
+      expect(isFilePathTool('delete_file'), isTrue);
+      expect(isFilePathTool('read_image'), isTrue);
+      expect(isFilePathTool('execute_command'), isFalse);
+
+      expect(extractLastSegment(r'"D:\Code\LingXi\src\main.java"'), 'main.java');
+      expect(extractLastSegment('/Users/dev/project/README.md/'), 'README.md');
+      expect(extractLastSegment('plain.txt'), 'plain.txt');
+    });
+
+    test('终端工具纯结果解析：剥离退出码、截断标记与后台任务分支', () {
+      final fg = parseCommandResult(
+        rawOutput: const {
+          'outcome': 'SUCCEEDED',
+          'output': 'hello world\nExiting code :0\n',
+        },
+        metaData: null,
+        unavailableReason: null,
+      );
+      expect(fg.isBackground, isFalse);
+      expect(fg.exitCode, 0);
+      expect(fg.truncated, isFalse);
+      expect(fg.stdout, 'hello world');
+
+      final metaTruncated = parseCommandResult(
+        rawOutput: const {
+          'outcome': 'FAILED',
+          'output': 'err line [OUTPUT_TRUNCATED]\nExiting code :2',
+        },
+        metaData: const {
+          '_meta': {
+            'commandOutput': {'exitCode': 2, 'truncated': true},
+          },
+        },
+        unavailableReason: null,
+      );
+      expect(metaTruncated.exitCode, 2);
+      expect(metaTruncated.truncated, isTrue);
+      expect(metaTruncated.stdout, 'err line [OUTPUT_TRUNCATED]');
+
+      final bg = parseCommandResult(
+        rawOutput: const {
+          'taskId': 'cmd-99',
+          'message': '后台运行中，请使用 manage_command 查询',
+        },
+        metaData: null,
+        unavailableReason: null,
+      );
+      expect(bg.isBackground, isTrue);
+      expect(bg.taskId, 'cmd-99');
+      expect(bg.backgroundMessage, '后台运行中，请使用 manage_command 查询');
+    });
   });
 }

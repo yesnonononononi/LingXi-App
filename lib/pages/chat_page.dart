@@ -58,6 +58,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   bool _stopping = false;
   bool _resuming = false;
   bool _showBackToBottom = false;
+  bool _followingBottom = true;
+  bool _followJumpScheduled = false;
 
   final List<ComposerAttachment> _attachments = [];
 
@@ -166,12 +168,25 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     setState(() {
       effect = _store.applySseEvent(raw, widget.sessionId);
     });
+    _scheduleFollowBottom();
     if (effect.shouldReconcile) {
       _scheduleReconcile();
     }
     if (effect.errorMessage != null && effect.errorMessage!.isNotEmpty) {
       _showToast(effect.errorMessage!);
     }
+  }
+
+  void _scheduleFollowBottom() {
+    if (!_followingBottom || _followJumpScheduled) return;
+    _followJumpScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _followJumpScheduled = false;
+      if (!mounted || !_followingBottom || !_scrollController.hasClients) return;
+      if (_scrollController.position.pixels > 0) {
+        _scrollController.jumpTo(0);
+      }
+    });
   }
 
   void _scheduleReconcile() {
@@ -184,6 +199,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   void _onScroll() {
     if (!_scrollController.hasClients) return;
     final pos = _scrollController.position;
+    if (pos.pixels <= 4) {
+      _followingBottom = true;
+    }
     final farFromBottom = pos.pixels > 96;
     if (farFromBottom != _showBackToBottom) {
       setState(() => _showBackToBottom = farFromBottom);
@@ -194,6 +212,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   }
 
   Future<void> _scrollToBottom({bool animated = false}) async {
+    _followingBottom = true;
     if (!_scrollController.hasClients) return;
     if (animated) {
       await _scrollController.animateTo(
@@ -231,6 +250,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _scrollToBottom();
         });
+      } else {
+        _scheduleFollowBottom();
       }
     } catch (error) {
       if (!mounted) return;
@@ -313,6 +334,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
     setState(() {
       _sending = true;
+      _followingBottom = true;
       if (wasIdle) {
         _store.addOptimisticUserMessage(
           commandId: commandId,
@@ -524,26 +546,35 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                         ),
                       )
                     else
-                      ListView.builder(
-                        controller: _scrollController,
-                        reverse: true,
-                        padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
-                        itemCount: rendered.length + (_hasMore ? 1 : 0),
-                        itemBuilder: (_, index) {
-                          if (_hasMore && index == rendered.length) {
-                            return Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 12),
-                              child: Center(
-                                child: Text(
-                                  _loadingOlder ? '加载更早的消息…' : '上滑加载更早的消息',
-                                  style: TextStyle(fontSize: 12, color: colors.textFaint),
-                                ),
-                              ),
-                            );
+                      NotificationListener<ScrollNotification>(
+                        onNotification: (notification) {
+                          if (notification is ScrollUpdateNotification &&
+                              notification.dragDetails != null) {
+                            _followingBottom = notification.metrics.pixels <= 24;
                           }
-                          final item = rendered[rendered.length - 1 - index];
-                          return _buildItemWidget(item);
+                          return false;
                         },
+                        child: ListView.builder(
+                          controller: _scrollController,
+                          reverse: true,
+                          padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
+                          itemCount: rendered.length + (_hasMore ? 1 : 0),
+                          itemBuilder: (_, index) {
+                            if (_hasMore && index == rendered.length) {
+                              return Padding(
+                                padding: const EdgeInsets.symmetric(vertical: 12),
+                                child: Center(
+                                  child: Text(
+                                    _loadingOlder ? '加载更早的消息…' : '上滑加载更早的消息',
+                                    style: TextStyle(fontSize: 12, color: colors.textFaint),
+                                  ),
+                                ),
+                              );
+                            }
+                            final item = rendered[rendered.length - 1 - index];
+                            return _buildItemWidget(item);
+                          },
+                        ),
                       ),
                     if (_showBackToBottom && rendered.isNotEmpty)
                       Positioned(

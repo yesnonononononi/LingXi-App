@@ -151,13 +151,17 @@ class _PcProcessSegmentRow extends StatefulWidget {
 }
 
 class _PcProcessSegmentRowState extends State<_PcProcessSegmentRow> {
+  final ScrollController _detailsScrollController = ScrollController();
   bool _expanded = false;
+  bool _followingDetails = true;
   bool _showAwaitModel = false;
   Timer? _awaitTimer;
+  String _lastDetailsSig = '';
 
   @override
   void initState() {
     super.initState();
+    _lastDetailsSig = _detailsSignature(widget.view);
     _syncAwaitTimer();
   }
 
@@ -167,6 +171,31 @@ class _PcProcessSegmentRowState extends State<_PcProcessSegmentRow> {
     if (oldWidget.awaitModel != widget.awaitModel) {
       _syncAwaitTimer();
     }
+    final nextSig = _detailsSignature(widget.view);
+    if (_expanded && widget.isOngoing && _followingDetails && nextSig != _lastDetailsSig) {
+      _scrollDetailsToBottom();
+    }
+    _lastDetailsSig = nextSig;
+  }
+
+  String _detailsSignature(ProcessSegmentView view) {
+    final items = view.segment.items;
+    if (items.isEmpty) return '0';
+    final last = items.last;
+    return switch (last) {
+      ThoughtProcessStep() => '${items.length}:t:${last.text.length}:${last.streaming}',
+      ToolProcessStep() =>
+        '${items.length}:c:${last.toolCall.status}:${last.toolCall.rawOutput?.length ?? 0}',
+      TextProcessStep() => '${items.length}:x:${last.text.length}:${last.streaming}',
+    };
+  }
+
+  void _scrollDetailsToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _expanded && _followingDetails && _detailsScrollController.hasClients) {
+        _detailsScrollController.jumpTo(_detailsScrollController.position.maxScrollExtent);
+      }
+    });
   }
 
   void _syncAwaitTimer() {
@@ -187,6 +216,7 @@ class _PcProcessSegmentRowState extends State<_PcProcessSegmentRow> {
   @override
   void dispose() {
     _awaitTimer?.cancel();
+    _detailsScrollController.dispose();
     super.dispose();
   }
 
@@ -200,7 +230,16 @@ class _PcProcessSegmentRowState extends State<_PcProcessSegmentRow> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         GestureDetector(
-          onTap: () => setState(() => _expanded = !_expanded),
+          onTap: () {
+            final next = !_expanded;
+            setState(() {
+              _expanded = next;
+              if (next) _followingDetails = true;
+            });
+            if (next && widget.isOngoing) {
+              _scrollDetailsToBottom();
+            }
+          },
           behavior: HitTestBehavior.opaque,
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 4),
@@ -247,18 +286,23 @@ class _PcProcessSegmentRowState extends State<_PcProcessSegmentRow> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: headline.previewKind == ProcessPreviewKind.text
-                          ? ClipRect(
-                              child: Align(
-                                alignment: Alignment.centerRight,
-                                widthFactor: 1.0,
-                                child: Text(
-                                  headline.preview,
-                                  maxLines: 1,
-                                  softWrap: false,
-                                  overflow: TextOverflow.clip,
-                                  style: TextStyle(fontSize: 12.5, color: colors.textFaint),
-                                ),
-                              ),
+                          ? LayoutBuilder(
+                              builder: (context, constraints) {
+                                return SingleChildScrollView(
+                                  scrollDirection: Axis.horizontal,
+                                  reverse: true,
+                                  physics: const NeverScrollableScrollPhysics(),
+                                  child: ConstrainedBox(
+                                    constraints: BoxConstraints(minWidth: constraints.maxWidth),
+                                    child: Text(
+                                      headline.preview,
+                                      maxLines: 1,
+                                      softWrap: false,
+                                      style: TextStyle(fontSize: 12.5, color: colors.textFaint),
+                                    ),
+                                  ),
+                                );
+                              },
                             )
                           : Text(
                               headline.preview,
@@ -299,26 +343,39 @@ class _PcProcessSegmentRowState extends State<_PcProcessSegmentRow> {
                   ),
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxHeight: 380),
-                    child: SingleChildScrollView(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          for (var i = 0; i < view.segment.items.length; i++) ...[
-                            if (i > 0) const SizedBox(height: 6),
-                            switch (view.segment.items[i]) {
-                              ThoughtProcessStep() => _PcThoughtStep(
-                                  key: ValueKey(view.segment.items[i].id),
-                                  step: view.segment.items[i] as ThoughtProcessStep,
-                                  isOngoing: widget.isOngoing,
-                                ),
-                              ToolProcessStep() => _PcToolRow(
-                                  key: ValueKey(view.segment.items[i].id),
-                                  toolCall: (view.segment.items[i] as ToolProcessStep).toolCall,
-                                ),
-                              TextProcessStep() => const SizedBox.shrink(),
-                            },
+                    child: NotificationListener<ScrollNotification>(
+                      onNotification: (notification) {
+                        if (notification is ScrollUpdateNotification &&
+                            notification.dragDetails != null) {
+                          final m = notification.metrics;
+                          _followingDetails = (m.maxScrollExtent - m.pixels) <= 24;
+                        }
+                        return false;
+                      },
+                      child: SingleChildScrollView(
+                        controller: _detailsScrollController,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            for (var i = 0; i < view.segment.items.length; i++) ...[
+                              if (i > 0) const SizedBox(height: 6),
+                              switch (view.segment.items[i]) {
+                                ThoughtProcessStep() => _PcThoughtStep(
+                                    key: ValueKey(view.segment.items[i].id),
+                                    step: view.segment.items[i] as ThoughtProcessStep,
+                                    isOngoing: widget.isOngoing,
+                                    onUserToggle: () => _followingDetails = false,
+                                  ),
+                                ToolProcessStep() => _PcToolRow(
+                                    key: ValueKey(view.segment.items[i].id),
+                                    toolCall: (view.segment.items[i] as ToolProcessStep).toolCall,
+                                    onUserToggle: () => _followingDetails = false,
+                                  ),
+                                TextProcessStep() => const SizedBox.shrink(),
+                              },
+                            ],
                           ],
-                        ],
+                        ),
                       ),
                     ),
                   ),
@@ -336,10 +393,12 @@ class _PcThoughtStep extends StatefulWidget {
     super.key,
     required this.step,
     required this.isOngoing,
+    this.onUserToggle,
   });
 
   final ThoughtProcessStep step;
   final bool isOngoing;
+  final VoidCallback? onUserToggle;
 
   @override
   State<_PcThoughtStep> createState() => _PcThoughtStepState();
@@ -355,33 +414,32 @@ class _PcThoughtStepState extends State<_PcThoughtStep> {
   @override
   void initState() {
     super.initState();
-    _scrollController.addListener(_onScroll);
+    if (_expanded && widget.step.streaming) {
+      _scheduleJumpToBottom();
+    }
   }
 
-  void _onScroll() {
-    if (!_scrollController.hasClients) return;
-    final pos = _scrollController.position;
-    final atBottom = (pos.maxScrollExtent - pos.pixels) <= 24;
-    if (atBottom != _following) {
-      setState(() => _following = atBottom);
-    }
+  void _scheduleJumpToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _expanded && _following && _scrollController.hasClients) {
+        _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+      }
+    });
   }
 
   @override
   void didUpdateWidget(_PcThoughtStep oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (_expanded && widget.step.streaming && _following && widget.step.text != oldWidget.step.text) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _scrollController.hasClients) {
-          _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
-        }
-      });
+    if (_expanded &&
+        widget.step.streaming &&
+        _following &&
+        (widget.step.text != oldWidget.step.text || !oldWidget.step.streaming)) {
+      _scheduleJumpToBottom();
     }
   }
 
   @override
   void dispose() {
-    _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     super.dispose();
   }
@@ -395,7 +453,17 @@ class _PcThoughtStepState extends State<_PcThoughtStep> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         GestureDetector(
-          onTap: () => setState(() => _userExpanded = !_expanded),
+          onTap: () {
+            final next = !_expanded;
+            setState(() {
+              _userExpanded = next;
+              if (next) _following = true;
+            });
+            widget.onUserToggle?.call();
+            if (next && widget.step.streaming) {
+              _scheduleJumpToBottom();
+            }
+          },
           behavior: HitTestBehavior.opaque,
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 2),
@@ -412,7 +480,7 @@ class _PcThoughtStepState extends State<_PcThoughtStep> {
                 ),
                 const SizedBox(width: 6),
                 LxSweepText(
-                  animating ? '深度思考' : '深度思考',
+                  '深度思考',
                   active: animating,
                   style: TextStyle(
                     fontSize: 13,
@@ -443,15 +511,65 @@ class _PcThoughtStepState extends State<_PcThoughtStep> {
             ),
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxHeight: 220),
-              child: SingleChildScrollView(
-                controller: _scrollController,
-                child: LxMarkdownBody(
-                  data: widget.step.text,
-                  baseFontSize: 13.5,
-                  baseLineHeight: 1.75,
-                  baseColor: colors.textMuted,
-                  streaming: animating,
-                ),
+              child: Stack(
+                children: [
+                  NotificationListener<ScrollNotification>(
+                    onNotification: (notification) {
+                      if (notification is ScrollUpdateNotification &&
+                          notification.dragDetails != null) {
+                        final m = notification.metrics;
+                        final atBottom = (m.maxScrollExtent - m.pixels) <= 24;
+                        if (atBottom != _following) {
+                          setState(() => _following = atBottom);
+                        }
+                      }
+                      return false;
+                    },
+                    child: SingleChildScrollView(
+                      controller: _scrollController,
+                      child: LxMarkdownBody(
+                        data: widget.step.text,
+                        baseFontSize: 13.5,
+                        baseLineHeight: 1.75,
+                        baseColor: colors.textMuted,
+                        streaming: animating,
+                      ),
+                    ),
+                  ),
+                  if (widget.step.streaming && !_following)
+                    Positioned(
+                      right: 4,
+                      bottom: 4,
+                      child: GestureDetector(
+                        onTap: () {
+                          setState(() => _following = true);
+                          _scheduleJumpToBottom();
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: colors.surface,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(color: colors.borderDefault),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: 0.14),
+                                blurRadius: 8,
+                                offset: const Offset(0, 2),
+                              ),
+                            ],
+                          ),
+                          child: Text(
+                            '↓ 回到底部',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: colors.textSecondary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
               ),
             ),
           ),
@@ -467,9 +585,11 @@ class _PcToolRow extends StatefulWidget {
   const _PcToolRow({
     super.key,
     required this.toolCall,
+    this.onUserToggle,
   });
 
   final ToolCallVO toolCall;
+  final VoidCallback? onUserToggle;
 
   @override
   State<_PcToolRow> createState() => _PcToolRowState();
@@ -477,6 +597,8 @@ class _PcToolRow extends StatefulWidget {
 
 class _PcToolRowState extends State<_PcToolRow> {
   static const int _maxBodyChars = 8000;
+  final GlobalKey<TooltipState> _headerTooltipKey = GlobalKey<TooltipState>();
+  final GlobalKey<TooltipState> _detailTooltipKey = GlobalKey<TooltipState>();
   bool _expanded = false;
   bool _copied = false;
 
@@ -555,9 +677,24 @@ class _PcToolRowState extends State<_PcToolRow> {
     final minusLines = diff?.minusLines ?? 0;
     final hasStat = diff != null && (plusLines > 0 || minusLines > 0);
 
-    final inputText = _clamp(_stringify(tc.rawInput));
-    final outputText = _clamp(_stringify(tc.rawOutput));
-    final errorText = _stringify(tc.unavailableReason);
+    final isCommandTool = tc.toolName == 'execute_command';
+    final cmdResult = isCommandTool
+        ? parseCommandResult(
+            rawOutput: tc.rawOutput,
+            metaData: tc.metaData,
+            unavailableReason: tc.unavailableReason,
+            maxChars: _maxBodyChars,
+          )
+        : null;
+
+    final fullTarget = cleanDisplayPath(meta.target);
+    final isPathTool = isFilePathTool(tc.toolName) && fullTarget.isNotEmpty;
+    final displayTarget = isPathTool ? extractLastSegment(fullTarget) : fullTarget;
+
+    final inputText = isCommandTool ? '' : _clamp(_stringify(tc.rawInput));
+    final outputText = isCommandTool ? '' : _clamp(_stringify(tc.rawOutput));
+    final errorText = isCommandTool ? '' : _stringify(tc.unavailableReason);
+    final copyPayload = isCommandTool ? (cmdResult?.stdout ?? '') : outputText;
 
     final iconColor = failed
         ? colors.danger
@@ -570,15 +707,78 @@ class _PcToolRowState extends State<_PcToolRow> {
       _ => colors.textFaint,
     };
 
-    final detailLabel = tc.toolName == 'execute_command'
+    final detailLabel = isCommandTool
         ? (meta.command.isNotEmpty ? meta.command : meta.intention)
-        : (meta.intention.isNotEmpty ? meta.intention : renderName);
+        : (isPathTool
+            ? displayTarget
+            : (meta.intention.isNotEmpty ? meta.intention : renderName));
+
+    Widget headerTargetText = Container(
+      decoration: BoxDecoration(
+        border: Border(
+          bottom: BorderSide(
+            color: colors.isDark ? colors.borderSubtle : colors.borderDefault,
+            width: 1,
+          ),
+        ),
+      ),
+      child: Text(
+        displayTarget,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontFamily: lxMonoFontFamily,
+          fontSize: 12.5,
+          color: colors.textSecondary,
+        ),
+      ),
+    );
+    if (isPathTool) {
+      headerTargetText = Tooltip(
+        key: _headerTooltipKey,
+        message: fullTarget,
+        showDuration: const Duration(seconds: 3),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _headerTooltipKey.currentState?.ensureTooltipVisible(),
+          child: headerTargetText,
+        ),
+      );
+    }
+
+    Widget detailTitleWidget = Text(
+      cleanDisplayPath(detailLabel),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        fontFamily: lxMonoFontFamily,
+        fontSize: 12,
+        color: colors.isDark ? colors.textSecondary : colors.textPrimarySoft,
+      ),
+    );
+    if (isPathTool) {
+      detailTitleWidget = Tooltip(
+        key: _detailTooltipKey,
+        message: fullTarget,
+        showDuration: const Duration(seconds: 3),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _detailTooltipKey.currentState?.ensureTooltipVisible(),
+          child: detailTitleWidget,
+        ),
+      );
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         GestureDetector(
-          onTap: expandable ? () => setState(() => _expanded = !_expanded) : null,
+          onTap: expandable
+              ? () {
+                  setState(() => _expanded = !_expanded);
+                  widget.onUserToggle?.call();
+                }
+              : null,
           behavior: HitTestBehavior.opaque,
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 3),
@@ -635,26 +835,7 @@ class _PcToolRowState extends State<_PcToolRow> {
                   Expanded(
                     child: Align(
                       alignment: Alignment.centerLeft,
-                      child: Container(
-                        decoration: BoxDecoration(
-                          border: Border(
-                            bottom: BorderSide(
-                              color: colors.isDark ? colors.borderSubtle : colors.borderDefault,
-                              width: 1,
-                            ),
-                          ),
-                        ),
-                        child: Text(
-                          cleanDisplayPath(meta.target),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontFamily: lxMonoFontFamily,
-                            fontSize: 12.5,
-                            color: colors.textSecondary,
-                          ),
-                        ),
-                      ),
+                      child: headerTargetText,
                     ),
                   ),
                 ] else
@@ -722,21 +903,15 @@ class _PcToolRowState extends State<_PcToolRow> {
                       ),
                       const SizedBox(width: 8),
                       Expanded(
-                        child: Text(
-                          cleanDisplayPath(detailLabel),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontFamily: lxMonoFontFamily,
-                            fontSize: 12,
-                            color: colors.isDark ? colors.textSecondary : colors.textPrimarySoft,
-                          ),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: detailTitleWidget,
                         ),
                       ),
-                      if (outputText.isNotEmpty) ...[
+                      if (copyPayload.isNotEmpty) ...[
                         const SizedBox(width: 8),
                         GestureDetector(
-                          onTap: () => _copyOutput(outputText),
+                          onTap: () => _copyOutput(copyPayload),
                           child: Text(
                             _copied ? '已复制' : '复制',
                             style: TextStyle(fontSize: 11.5, color: colors.textMuted),
@@ -750,17 +925,139 @@ class _PcToolRowState extends State<_PcToolRow> {
                   padding: const EdgeInsets.all(12),
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxHeight: 240),
-                    child: ToolDetailBody(
-                      diff: diff,
-                      inputText: inputText,
-                      outputText: outputText,
-                      errorText: errorText,
-                    ),
+                    child: cmdResult != null
+                        ? _CommandResultBody(result: cmdResult)
+                        : ToolDetailBody(
+                            diff: diff,
+                            inputText: inputText,
+                            outputText: outputText,
+                            errorText: errorText,
+                          ),
                   ),
                 ),
               ],
             ),
           ),
+      ],
+    );
+  }
+}
+
+/// 终端工具纯结果视图（对齐 PC `CommandOutputResult.vue`：隐藏入参/外层 JSON，仅显示退出码/截断/输出）。
+class _CommandResultBody extends StatelessWidget {
+  const _CommandResultBody({required this.result});
+
+  final CommandResultView result;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.lx;
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (result.error.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: SelectableText(
+              result.error,
+              style: TextStyle(
+                fontFamily: lxMonoFontFamily,
+                fontSize: 12,
+                color: colors.danger,
+              ),
+            ),
+          ),
+        if (result.isBackground) ...[
+          SelectableText(
+            '已转入后台执行 · 任务 ID ${result.taskId}',
+            style: TextStyle(
+              fontFamily: lxMonoFontFamily,
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+              color: colors.textSecondary,
+            ),
+          ),
+          if (result.backgroundMessage.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              result.backgroundMessage,
+              style: TextStyle(fontSize: 12.5, color: colors.textMuted),
+            ),
+          ],
+        ] else ...[
+          if (result.exitCode != null || result.truncated)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Row(
+                children: [
+                  if (result.exitCode != null)
+                    Text(
+                      '退出码 ${result.exitCode}',
+                      style: TextStyle(
+                        fontFamily: lxMonoFontFamily,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w500,
+                        color: result.exitCode == 0 ? colors.textMuted : colors.danger,
+                      ),
+                    ),
+                  if (result.exitCode != null && result.truncated) const SizedBox(width: 8),
+                  if (result.truncated)
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                      decoration: BoxDecoration(
+                        color: colors.warning.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: colors.borderSubtle),
+                      ),
+                      child: Text(
+                        '截断',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: colors.warning,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          if (result.stdout.isNotEmpty)
+            Flexible(
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: colors.surfaceSunken,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: colors.borderSubtle),
+                ),
+                child: SingleChildScrollView(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: SelectableText(
+                      result.stdout,
+                      style: TextStyle(
+                        fontFamily: lxMonoFontFamily,
+                        fontSize: 12,
+                        height: 1.48,
+                        color: colors.textPrimarySoft,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            )
+          else if (result.error.isEmpty)
+            Text(
+              '(暂无输出)',
+              style: TextStyle(
+                fontFamily: lxMonoFontFamily,
+                fontSize: 12,
+                color: colors.textFaint,
+              ),
+            ),
+        ],
       ],
     );
   }
