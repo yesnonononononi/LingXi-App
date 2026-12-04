@@ -225,70 +225,83 @@ class _DiffBlock extends StatelessWidget {
         borderRadius: BorderRadius.circular(8),
         border: Border.all(color: colors.borderSubtle),
       ),
+      clipBehavior: Clip.antiAlias,
       padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          for (final line in lines)
-            Container(
-              color: switch (line.kind) {
-                DiffLineKind.add => colors.diffAddBg,
-                DiffLineKind.del => colors.diffDelBg,
-                DiffLineKind.context => Colors.transparent,
-              },
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SizedBox(
-                    width: 30,
-                    child: Text(
-                      line.lineNumber?.toString() ?? '',
-                      textAlign: TextAlign.right,
-                      style: TextStyle(
-                        fontFamily: lxMonoFontFamily,
-                        fontSize: 11,
-                        height: 1.5,
-                        color: colors.textMuted,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  SizedBox(
-                    width: 12,
-                    child: Text(
-                      switch (line.kind) {
-                        DiffLineKind.add => '+',
-                        DiffLineKind.del => '-',
-                        DiffLineKind.context => ' ',
-                      },
-                      style: TextStyle(
-                        fontFamily: lxMonoFontFamily,
-                        fontSize: 11,
-                        height: 1.5,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          return SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minWidth: constraints.maxWidth),
+              child: IntrinsicWidth(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final line in lines)
+                      Container(
                         color: switch (line.kind) {
-                          DiffLineKind.add => colors.diffAddInk,
-                          DiffLineKind.del => colors.diffDelInk,
-                          DiffLineKind.context => colors.textMuted,
+                          DiffLineKind.add => colors.diffAddBg,
+                          DiffLineKind.del => colors.diffDelBg,
+                          DiffLineKind.context => Colors.transparent,
                         },
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            SizedBox(
+                              width: 30,
+                              child: Text(
+                                line.lineNumber?.toString() ?? '',
+                                textAlign: TextAlign.right,
+                                style: TextStyle(
+                                  fontFamily: lxMonoFontFamily,
+                                  fontSize: 11,
+                                  height: 1.5,
+                                  color: colors.textMuted,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            SizedBox(
+                              width: 12,
+                              child: Text(
+                                switch (line.kind) {
+                                  DiffLineKind.add => '+',
+                                  DiffLineKind.del => '-',
+                                  DiffLineKind.context => ' ',
+                                },
+                                style: TextStyle(
+                                  fontFamily: lxMonoFontFamily,
+                                  fontSize: 11,
+                                  height: 1.5,
+                                  color: switch (line.kind) {
+                                    DiffLineKind.add => colors.diffAddInk,
+                                    DiffLineKind.del => colors.diffDelInk,
+                                    DiffLineKind.context => colors.textMuted,
+                                  },
+                                ),
+                              ),
+                            ),
+                            Text(
+                              line.text,
+                              softWrap: false,
+                              style: TextStyle(
+                                fontFamily: lxMonoFontFamily,
+                                fontSize: 11.5,
+                                height: 1.5,
+                                color: colors.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                  ),
-                  Expanded(
-                    child: Text(
-                      line.text,
-                      style: TextStyle(
-                        fontFamily: lxMonoFontFamily,
-                        fontSize: 11.5,
-                        height: 1.5,
-                        color: colors.textSecondary,
-                      ),
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
-        ],
+          );
+        },
       ),
     );
   }
@@ -315,16 +328,27 @@ class _DetailSection extends StatelessWidget {
         children: [
           Text(label, style: TextStyle(fontSize: 11, color: colors.textMuted)),
           const SizedBox(height: 3),
-          SelectionArea(
-            child: Text(
-              body,
-              style: TextStyle(
-                fontFamily: lxMonoFontFamily,
-                fontSize: 11.5,
-                height: 1.45,
-                color: isError ? colors.danger : colors.textSecondary,
-              ),
-            ),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              return SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minWidth: constraints.maxWidth),
+                  child: SelectionArea(
+                    child: Text(
+                      body,
+                      softWrap: false,
+                      style: TextStyle(
+                        fontFamily: lxMonoFontFamily,
+                        fontSize: 11.5,
+                        height: 1.45,
+                        color: isError ? colors.danger : colors.textSecondary,
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
           ),
         ],
       ),

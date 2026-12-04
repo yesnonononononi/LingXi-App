@@ -1005,12 +1005,18 @@ class _CommandResultBody extends StatelessWidget {
         if (result.error.isNotEmpty)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
-            child: SelectableText(
-              result.error,
-              style: TextStyle(
-                fontFamily: lxMonoFontFamily,
-                fontSize: 12,
-                color: colors.danger,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: SelectionArea(
+                child: Text(
+                  result.error,
+                  softWrap: false,
+                  style: TextStyle(
+                    fontFamily: lxMonoFontFamily,
+                    fontSize: 12,
+                    color: colors.danger,
+                  ),
+                ),
               ),
             ),
           ),
@@ -1077,19 +1083,29 @@ class _CommandResultBody extends StatelessWidget {
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(color: colors.borderSubtle),
                 ),
-                child: SingleChildScrollView(
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: SelectableText(
-                      result.stdout,
-                      style: TextStyle(
-                        fontFamily: lxMonoFontFamily,
-                        fontSize: 12,
-                        height: 1.48,
-                        color: colors.textPrimarySoft,
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    return SingleChildScrollView(
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(minWidth: constraints.maxWidth),
+                          child: SelectionArea(
+                            child: Text(
+                              result.stdout,
+                              softWrap: false,
+                              style: TextStyle(
+                                fontFamily: lxMonoFontFamily,
+                                fontSize: 12,
+                                height: 1.48,
+                                color: colors.textPrimarySoft,
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
+                    );
+                  },
                 ),
               ),
             )
