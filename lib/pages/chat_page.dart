@@ -99,6 +99,13 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     }
   }
 
+  @override
+  void didChangeMetrics() {
+    if (_followingBottom) {
+      _scheduleFollowBottom();
+    }
+  }
+
   Future<void> _initSession() async {
     if (widget.services.configStore.config == null) {
       _goPair();
@@ -183,8 +190,23 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _followJumpScheduled = false;
       if (!mounted || !_followingBottom || !_scrollController.hasClients) return;
-      if (_scrollController.position.pixels > 0) {
-        _scrollController.jumpTo(0);
+      final max = _scrollController.position.maxScrollExtent;
+      if (max > 0 && (_scrollController.position.pixels - max).abs() > 1) {
+        _scrollController.jumpTo(max);
+      }
+    });
+  }
+
+  void _anchorToBottom({int remainingPasses = 3}) {
+    _followingBottom = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_followingBottom || !_scrollController.hasClients) return;
+      final max = _scrollController.position.maxScrollExtent;
+      if (max > 0) {
+        _scrollController.jumpTo(max);
+      }
+      if (remainingPasses > 1) {
+        _anchorToBottom(remainingPasses: remainingPasses - 1);
       }
     });
   }
@@ -199,14 +221,15 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   void _onScroll() {
     if (!_scrollController.hasClients) return;
     final pos = _scrollController.position;
-    if (pos.pixels <= 4) {
+    final distFromBottom = pos.maxScrollExtent - pos.pixels;
+    if (distFromBottom <= 8) {
       _followingBottom = true;
     }
-    final farFromBottom = pos.pixels > 96;
+    final farFromBottom = pos.maxScrollExtent > 0 && distFromBottom > 96;
     if (farFromBottom != _showBackToBottom) {
       setState(() => _showBackToBottom = farFromBottom);
     }
-    if (pos.pixels >= pos.maxScrollExtent - 120 && _hasMore && !_loadingOlder) {
+    if (pos.pixels <= 120 && _hasMore && !_loadingOlder) {
       _loadOlder();
     }
   }
@@ -214,14 +237,15 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   Future<void> _scrollToBottom({bool animated = false}) async {
     _followingBottom = true;
     if (!_scrollController.hasClients) return;
+    final target = _scrollController.position.maxScrollExtent;
     if (animated) {
       await _scrollController.animateTo(
-        0,
+        target,
         duration: const Duration(milliseconds: 240),
         curve: Curves.easeOut,
       );
     } else {
-      _scrollController.jumpTo(0);
+      _scrollController.jumpTo(target);
     }
   }
 
@@ -247,9 +271,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       });
 
       if (anchor) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _scrollToBottom();
-        });
+        _anchorToBottom();
       } else {
         _scheduleFollowBottom();
       }
@@ -265,6 +287,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   Future<void> _loadOlder() async {
     if (!_hasMore || _loadingOlder || _olderCursor == null) return;
+    final hadClients = _scrollController.hasClients;
+    final prevMax = hadClients ? _scrollController.position.maxScrollExtent : 0.0;
+    final prevPixels = hadClients ? _scrollController.position.pixels : 0.0;
     setState(() => _loadingOlder = true);
     try {
       final page = await widget.services.sessionApi.listMessages(
@@ -278,6 +303,15 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         _hasMore = page.hasMore;
         _store.applyMessagePage(page);
       });
+      if (hadClients) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || !_scrollController.hasClients) return;
+          final delta = _scrollController.position.maxScrollExtent - prevMax;
+          if (delta > 0) {
+            _scrollController.jumpTo(prevPixels + delta);
+          }
+        });
+      }
     } catch (error) {
       if (mounted) _showToast(describeError(error));
     } finally {
@@ -343,7 +377,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         );
       }
     });
-    _scrollToBottom();
+    _anchorToBottom();
 
     try {
       // 确保 SSE 已完成 READY 握手再发命令，避免首帧事件在入桶前丢失。
@@ -550,28 +584,28 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                         onNotification: (notification) {
                           if (notification is ScrollUpdateNotification &&
                               notification.dragDetails != null) {
-                            _followingBottom = notification.metrics.pixels <= 24;
+                            final m = notification.metrics;
+                            _followingBottom = (m.maxScrollExtent - m.pixels) <= 32;
                           }
                           return false;
                         },
                         child: ListView.builder(
                           controller: _scrollController,
-                          reverse: true,
                           padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
                           itemCount: rendered.length + (_hasMore ? 1 : 0),
                           itemBuilder: (_, index) {
-                            if (_hasMore && index == rendered.length) {
+                            if (_hasMore && index == 0) {
                               return Padding(
                                 padding: const EdgeInsets.symmetric(vertical: 12),
                                 child: Center(
                                   child: Text(
-                                    _loadingOlder ? '加载更早的消息…' : '上滑加载更早的消息',
+                                    _loadingOlder ? '加载更早的消息…' : '下拉加载更早的消息',
                                     style: TextStyle(fontSize: 12, color: colors.textFaint),
                                   ),
                                 ),
                               );
                             }
-                            final item = rendered[rendered.length - 1 - index];
+                            final item = rendered[index - (_hasMore ? 1 : 0)];
                             return _buildItemWidget(item);
                           },
                         ),

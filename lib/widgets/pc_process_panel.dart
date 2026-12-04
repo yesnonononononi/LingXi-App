@@ -99,6 +99,17 @@ class _PcProcessPanelState extends State<PcProcessPanel> {
           duration: const Duration(milliseconds: 180),
           curve: Curves.easeOut,
           alignment: Alignment.topCenter,
+          onEnd: () {
+            if (mounted && _wholeExpanded && _userWholeExpanded == true) {
+              Scrollable.ensureVisible(
+                context,
+                alignment: 1.0,
+                duration: const Duration(milliseconds: 200),
+                curve: Curves.easeOut,
+                alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+              );
+            }
+          },
           child: _wholeExpanded
               ? Padding(
                   padding: EdgeInsets.only(top: _showWholeToggle ? 4 : 0),
@@ -198,6 +209,19 @@ class _PcProcessSegmentRowState extends State<_PcProcessSegmentRow> {
     });
   }
 
+  void _ensureVisibleAtBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_expanded) return;
+      Scrollable.ensureVisible(
+        context,
+        alignment: 1.0,
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOut,
+        alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+      );
+    });
+  }
+
   void _syncAwaitTimer() {
     _awaitTimer?.cancel();
     _awaitTimer = null;
@@ -236,8 +260,9 @@ class _PcProcessSegmentRowState extends State<_PcProcessSegmentRow> {
               _expanded = next;
               if (next) _followingDetails = true;
             });
-            if (next && widget.isOngoing) {
+            if (next) {
               _scrollDetailsToBottom();
+              _ensureVisibleAtBottom();
             }
           },
           behavior: HitTestBehavior.opaque,
@@ -329,6 +354,13 @@ class _PcProcessSegmentRowState extends State<_PcProcessSegmentRow> {
           duration: const Duration(milliseconds: 180),
           curve: Curves.easeOut,
           alignment: Alignment.topCenter,
+          onEnd: () {
+            if (!mounted || !_expanded) return;
+            if (_followingDetails) {
+              _scrollDetailsToBottom();
+            }
+            _ensureVisibleAtBottom();
+          },
           child: _expanded
               ? Container(
                   margin: const EdgeInsets.only(top: 2, bottom: 8, left: 6),
@@ -775,8 +807,21 @@ class _PcToolRowState extends State<_PcToolRow> {
         GestureDetector(
           onTap: expandable
               ? () {
-                  setState(() => _expanded = !_expanded);
+                  final next = !_expanded;
+                  setState(() => _expanded = next);
                   widget.onUserToggle?.call();
+                  if (next) {
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (!mounted || !_expanded) return;
+                      Scrollable.ensureVisible(
+                        context,
+                        alignment: 1.0,
+                        duration: const Duration(milliseconds: 180),
+                        curve: Curves.easeOut,
+                        alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+                      );
+                    });
+                  }
                 }
               : null,
           behavior: HitTestBehavior.opaque,
