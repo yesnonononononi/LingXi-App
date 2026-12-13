@@ -4,8 +4,6 @@ LingXi 的 Android 手机端：配对电脑后远程下发指令，并在手机�
 
 Flutter 实现，配套服务端由 LingXi 桌面端提供（HTTP + SSE，默认 8088 端口）。
 
-> **仓库状态**：当前只公开了 LICENSE、README 与 .gitignore，Flutter 源码尚未推送。
-
 ## 能力范围
 
 - **设备接入**：填写电脑端地址（局域网 / Tailscale / 隧道）与 6 位一次性接入码，把本机公钥登记到后端台账；之后只用本机私钥签名换短期令牌，令牌存平台 keystore。
