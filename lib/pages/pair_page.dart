@@ -32,7 +32,7 @@ class _PairPageState extends State<PairPage> {
     super.initState();
     final remembered = widget.services.configStore.endpoint;
     _baseUrlController = TextEditingController(
-      text: remembered?.baseUrl ?? 'http://100.66.168.1:8088',
+      text: remembered?.baseUrl ?? 'http://192.168.1.100:8088',
     );
     _codeController = TextEditingController();
     _deviceController = TextEditingController(
