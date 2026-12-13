@@ -46,3 +46,12 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Android signing material
+*.jks
+*.keystore
+key.properties
+local.properties
+
+# Local agent workspace
+.lingxi/
