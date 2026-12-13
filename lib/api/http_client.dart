@@ -38,7 +38,7 @@ String describeError(Object error) {
   if (error is! ApiError) return '操作失败，请重试';
   switch (error.kind) {
     case ApiErrorKind.unauthorized:
-      return '设备未授权或凭证已失效，请重新配对';
+      return '设备未接入或凭证已失效，请重新接入';
     case ApiErrorKind.forbidden:
       return '没有权限执行该操作';
     case ApiErrorKind.notFound:
@@ -71,7 +71,10 @@ class FormFieldEntry {
   final String value;
 }
 
-/// 统一 HTTP 客户端封装：自动附带 Bearer 凭证、解包 `Result.data`、处理 401 失效。
+/// 统一 HTTP 客户端封装：自动附带 Bearer 凭证、解包 `Result.data`、401 自动换令牌并重试。
+///
+/// 令牌是短期凭证，过期与后端撤销都会表现为 401。两者的区别靠续期结果判定：
+/// 能用本机私钥换到新令牌就是前者（重试即可），换不到才是后者（清掉绑定回去重新接入）。
 class LxHttpClient {
   LxHttpClient({
     required this.configStore,
@@ -80,6 +83,64 @@ class LxHttpClient {
 
   final AppConfigStore configStore;
   final http.Client _client;
+
+  /// 换令牌回调，装配期由服务容器注入（它需要本机私钥，而本类只管发请求）。
+  Future<String?> Function()? tokenRenewer;
+
+  /// 发请求并在 401 时尝试续期重放一次。
+  ///
+  /// 重放只做一次：换到新令牌后仍是 401，说明这台设备在后端真的没有资格了。
+  Future<http.Response> _send(
+    Future<http.BaseRequest> Function(String token) build, {
+    required bool auth,
+    required Duration timeout,
+  }) async {
+    var token = auth ? (configStore.config?.token ?? '') : '';
+    var response = await _dispatch(build, token, timeout);
+    if (auth && response.statusCode == 401) {
+      final renewed = await _renew();
+      if (renewed != null && renewed.isNotEmpty) {
+        token = renewed;
+        response = await _dispatch(build, token, timeout);
+      }
+    }
+    if (auth && response.statusCode == 401) {
+      await configStore.clearConfig();
+    }
+    return response;
+  }
+
+  /// 续期失败返回 null；**网络故障直接抛出**。
+  ///
+  /// 连不上不代表凭证失效，把绑定关系清掉会把「暂时离线」误判成「被踢下线」，
+  /// 用户被迫重新接入 —— 这是两种完全不同的失败，不能共用一个出口。
+  Future<String?> _renew() async {
+    final renew = tokenRenewer;
+    if (renew == null) return null;
+    try {
+      return await renew();
+    } on ApiError catch (e) {
+      if (e.kind == ApiErrorKind.network) rethrow;
+      return null;
+    }
+  }
+
+  Future<http.Response> _dispatch(
+    Future<http.BaseRequest> Function(String token) build,
+    String token,
+    Duration timeout,
+  ) async {
+    try {
+      final streamed = await _client.send(await build(token)).timeout(timeout);
+      return await http.Response.fromStream(streamed).timeout(timeout);
+    } on TimeoutException {
+      throw ApiError(ApiErrorKind.network, '请求超时');
+    } on ApiError {
+      rethrow;
+    } catch (_) {
+      throw ApiError(ApiErrorKind.network, '网络不可达');
+    }
+  }
 
   Future<T> request<T>(
     String path, {
@@ -93,15 +154,12 @@ class LxHttpClient {
   }) async {
     final config = configStore.config;
     if (auth && config == null) {
-      throw ApiError(ApiErrorKind.unauthorized, '尚未配对', status: 401);
+      throw ApiError(ApiErrorKind.unauthorized, '尚未接入', status: 401);
     }
 
     final resolvedBase = normalizeBaseUrl(baseUrl ?? config?.baseUrl ?? '');
     final uri = Uri.parse('$resolvedBase$path');
     final headers = <String, String>{'Accept': 'application/json'};
-    if (auth && config != null) {
-      headers['Authorization'] = 'Bearer ${config.token}';
-    }
 
     List<int>? bodyBytes;
     if (formFields != null) {
@@ -123,24 +181,18 @@ class LxHttpClient {
       bodyBytes = utf8.encode(jsonEncode(data));
     }
 
-    late final http.Response response;
-    try {
+    final response = await _send((token) async {
       final req = http.Request(method, uri);
       req.headers.addAll(headers);
+      if (token.isNotEmpty) {
+        req.headers['Authorization'] = 'Bearer $token';
+      }
       if (bodyBytes != null) {
         req.bodyBytes = bodyBytes;
       }
-      final streamed = await _client.send(req).timeout(timeout);
-      response = await http.Response.fromStream(streamed).timeout(timeout);
-    } on TimeoutException {
-      throw ApiError(ApiErrorKind.network, '请求超时');
-    } catch (_) {
-      throw ApiError(ApiErrorKind.network, '网络不可达');
-    }
+      return req;
+    }, auth: auth, timeout: timeout);
 
-    if (response.statusCode == 401) {
-      await configStore.clearConfig();
-    }
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw ApiError(
         _classifyStatus(response.statusCode),
@@ -176,28 +228,24 @@ class LxHttpClient {
   }) async {
     final config = configStore.config;
     if (config == null) {
-      throw ApiError(ApiErrorKind.unauthorized, '尚未配对', status: 401);
+      throw ApiError(ApiErrorKind.unauthorized, '尚未接入', status: 401);
     }
 
     final uri = Uri.parse('${config.baseUrl}$path');
-    final req = http.MultipartRequest('POST', uri)
-      ..headers['Authorization'] = 'Bearer ${config.token}'
-      ..headers['Accept'] = 'application/json';
-    req.files.add(await http.MultipartFile.fromPath(fieldName, filePath));
+    final response = await _send(
+      (token) async {
+        final req = http.MultipartRequest('POST', uri)
+          ..headers['Accept'] = 'application/json';
+        if (token.isNotEmpty) {
+          req.headers['Authorization'] = 'Bearer $token';
+        }
+        req.files.add(await http.MultipartFile.fromPath(fieldName, filePath));
+        return req;
+      },
+      auth: true,
+      timeout: const Duration(seconds: 30),
+    );
 
-    late final http.Response response;
-    try {
-      final streamed = await _client.send(req).timeout(const Duration(seconds: 30));
-      response = await http.Response.fromStream(streamed).timeout(const Duration(seconds: 30));
-    } on TimeoutException {
-      throw ApiError(ApiErrorKind.network, '上传超时');
-    } catch (_) {
-      throw ApiError(ApiErrorKind.network, '上传失败，请检查网络');
-    }
-
-    if (response.statusCode == 401) {
-      await configStore.clearConfig();
-    }
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw ApiError(
         _classifyStatus(response.statusCode),
@@ -227,16 +275,17 @@ class LxHttpClient {
   String absoluteUrl(String path, {bool withToken = false}) {
     final config = configStore.config;
     final base = config?.baseUrl ?? '';
+    final token = config?.token ?? '';
     if (path.startsWith('http://') || path.startsWith('https://')) {
-      if (!withToken || config == null || path.contains('access_token=')) {
+      if (!withToken || token.isEmpty || path.contains('access_token=')) {
         return path;
       }
       final sep = path.contains('?') ? '&' : '?';
-      return '$path${sep}access_token=${Uri.encodeQueryComponent(config.token)}';
+      return '$path${sep}access_token=${Uri.encodeQueryComponent(token)}';
     }
     final normalizedPath = path.startsWith('/') ? path : '/$path';
-    if (!withToken || config == null) return '$base$normalizedPath';
+    if (!withToken || token.isEmpty) return '$base$normalizedPath';
     final sep = normalizedPath.contains('?') ? '&' : '?';
-    return '$base$normalizedPath${sep}access_token=${Uri.encodeQueryComponent(config.token)}';
+    return '$base$normalizedPath${sep}access_token=${Uri.encodeQueryComponent(token)}';
   }
 }

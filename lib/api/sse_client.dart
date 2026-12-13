@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'package:http/http.dart' as http;
 import '../config/app_config.dart';
+import 'http_client.dart';
 
 /// 传输层信号事件名（不进业务消息状态机）。
 const String sseSignalReady = 'READY';
@@ -113,7 +114,7 @@ Future<void> readSseByteStream(
 /// 会话级实时事件流客户端（连接 `GET /a/completion/{sessionId}/events`）。
 ///
 /// 负责：
-/// - 单一连接 + 401 立刻清凭证停重试；
+/// - 单一连接；401 先试续期，凭证确实失效才清绑定停重试；
 /// - 消费 `READY`（区分首次就绪与断线重连）与 `HEARTBEAT`；
 /// - 60 秒无任何帧心跳看门狗主动重连；
 /// - 有界退避重试（最多 5 次）与生命周期安全释放。
@@ -126,7 +127,9 @@ class SessionSseClient {
     this.onHealthChange,
     this.onUnauthorized,
     this.onConnectionClosed,
-  });
+    this.tokenRenewer,
+    http.Client Function()? clientFactory,
+  }) : createClient = clientFactory ?? http.Client.new;
 
   static const int maxReconnectAttempts = 5;
   static const Duration heartbeatTimeout = Duration(seconds: 60);
@@ -139,6 +142,12 @@ class SessionSseClient {
   final Future<void> Function()? onUnauthorized;
   final void Function()? onConnectionClosed;
 
+  /// 换令牌回调，与 [LxHttpClient] 同一个（它需要本机私钥，本类不持有密码学）。
+  final Future<String?> Function()? tokenRenewer;
+
+  /// 创建底层连接；测试注入内存实现，生产用平台默认。
+  final http.Client Function() createClient;
+
   http.Client? _activeClient;
   Timer? _retryTimer;
   Timer? _watchdogTimer;
@@ -147,6 +156,9 @@ class SessionSseClient {
   bool _everReady = false;
   int _attempts = 0;
   int _generation = 0;
+
+  /// 本轮重连周期内是否已经试过续期，避免「续期成功但令牌仍无效」时无限重连。
+  bool _renewAttempted = false;
   DateTime _lastFrameAt = DateTime.now();
   StreamHealthState _health = StreamHealthState.idle;
   final List<Completer<bool>> _readyWaiters = [];
@@ -184,6 +196,7 @@ class SessionSseClient {
   void start() {
     if (_disposed) return;
     _attempts = 0;
+    _renewAttempted = false;
     _connect();
   }
 
@@ -192,6 +205,7 @@ class SessionSseClient {
     _retryTimer?.cancel();
     _retryTimer = null;
     _attempts = 0;
+    _renewAttempted = false;
     _ready = false;
     _flushWaiters(false);
     _closeActiveClient();
@@ -222,6 +236,40 @@ class SessionSseClient {
     client?.close();
   }
 
+  /// 401 自愈：令牌过期可以用私钥换新，凭证真失效才清绑定。
+  ///
+  /// 长连接是第一个撞上令牌到期的请求：若这里直接清绑定，用户会莫名其妙被赶回接入页，
+  /// 而后端台账里这台设备其实还是合法的。
+  Future<void> _handleUnauthorized(int generation) async {
+    final renew = tokenRenewer;
+    if (renew != null && !_renewAttempted) {
+      _renewAttempted = true;
+      try {
+        final token = await renew();
+        if (_disposed || generation != _generation) return;
+        if (token != null && token.isNotEmpty) {
+          _attempts = 0;
+          _connect();
+          return;
+        }
+      } on ApiError catch (e) {
+        if (e.kind == ApiErrorKind.network) {
+          // 断网不是凭证失效：保留绑定，走常规退避重连。
+          _scheduleRetry(generation);
+          return;
+        }
+      }
+      if (_disposed || generation != _generation) return;
+    }
+
+    await configStore.clearConfig();
+    if (_disposed) return;
+    _ready = false;
+    _flushWaiters(false);
+    _setHealth(StreamHealthState.failed);
+    await onUnauthorized?.call();
+  }
+
   void _armWatchdog(int generation) {
     _watchdogTimer?.cancel();
     _watchdogTimer = Timer.periodic(const Duration(seconds: 15), (_) {
@@ -246,7 +294,7 @@ class SessionSseClient {
     _ready = false;
     _setHealth(_attempts == 0 ? StreamHealthState.connecting : StreamHealthState.reconnecting);
 
-    final client = http.Client();
+    final client = createClient();
     _activeClient = client;
     _lastFrameAt = DateTime.now();
     _armWatchdog(generation);
@@ -256,19 +304,18 @@ class SessionSseClient {
         '${config.baseUrl}/a/completion/${Uri.encodeComponent(sessionId)}/events',
       );
       final req = http.Request('GET', uri)
-        ..headers['Authorization'] = 'Bearer ${config.token}'
         ..headers['Accept'] = 'text/event-stream'
         ..headers['Cache-Control'] = 'no-cache';
+      if (config.token.isNotEmpty) {
+        req.headers['Authorization'] = 'Bearer ${config.token}';
+      }
 
       final response = await client.send(req).timeout(const Duration(seconds: 15));
       if (_disposed || generation != _generation) return;
 
       if (response.statusCode == 401) {
-        await configStore.clearConfig();
-        _ready = false;
-        _flushWaiters(false);
-        _setHealth(StreamHealthState.failed);
-        await onUnauthorized?.call();
+        _closeActiveClient();
+        await _handleUnauthorized(generation);
         return;
       }
 

@@ -5,7 +5,8 @@ import '../services/lingxi_services.dart';
 import '../theme/lx_theme.dart';
 import 'sessions_page.dart';
 
-/// 设备配对页：输入桌面端地址（局域网或 Tailscale IP）与 6 位一次性配对码兑换 Bearer 凭证。
+/// 设备接入页：输入电脑端地址（局域网 / Tailscale / 隧道）与 6 位一次性接入码，
+/// 用本机公钥换一台已登记设备身份。
 class PairPage extends StatefulWidget {
   const PairPage({
     super.key,
@@ -57,24 +58,16 @@ class _PairPageState extends State<PairPage> {
     }
     final code = _codeController.text.trim();
     if (code.length != 6) {
-      _showToast('配对码为 6 位数字');
+      _showToast('接入码为 6 位数字');
       return;
     }
 
     setState(() => _submitting = true);
     try {
-      final result = await widget.services.remoteApi.exchange(
+      await widget.services.remoteAuth.bootstrap(
         baseUrl: url,
         code: code,
         deviceName: _deviceController.text,
-      );
-      await widget.services.configStore.saveConfig(
-        PairConfig(
-          baseUrl: url,
-          token: result.token,
-          deviceId: result.deviceId,
-          deviceName: result.name,
-        ),
       );
       if (!mounted) return;
       Navigator.of(context).pushAndRemoveUntil(
@@ -99,7 +92,7 @@ class _PairPageState extends State<PairPage> {
       appBar: AppBar(
         title: const Padding(
           padding: EdgeInsets.symmetric(horizontal: 16),
-          child: Text('配对电脑端', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+          child: Text('连接电脑端', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
         ),
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(1),
@@ -119,14 +112,14 @@ class _PairPageState extends State<PairPage> {
                   border: Border.all(color: colors.warning.withValues(alpha: 0.5)),
                 ),
                 child: Text(
-                  '电脑端密钥已变更或设备被移除，之前的配对已失效。地址已帮你填好，重新输入配对码即可。',
+                  '电脑端身份已变化或本机设备已被移除，之前的接入已失效。地址已帮你填好，重新输入接入码即可。',
                   style: TextStyle(fontSize: 13, height: 1.5, color: colors.warning),
                 ),
               ),
               const SizedBox(height: 14),
             ],
             Text(
-              '在电脑端「设置 → 远程接入」生成一次性配对码，填到下面。手机与电脑需在同一局域网或 Tailscale 网络下。',
+              '在电脑端「设置 → 远程接入」生成一次性接入码，填到下面。手机与电脑需在同一局域网或 Tailscale 网络下。',
               style: TextStyle(fontSize: 13, height: 1.55, color: colors.textMuted),
             ),
             const SizedBox(height: 16),
@@ -146,7 +139,7 @@ class _PairPageState extends State<PairPage> {
                   ),
                   Divider(height: 1, color: colors.borderSubtle),
                   _FormRow(
-                    label: '配对码',
+                    label: '接入码',
                     controller: _codeController,
                     hint: '6 位数字',
                     keyboardType: TextInputType.number,
@@ -173,7 +166,7 @@ class _PairPageState extends State<PairPage> {
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                 ),
                 child: Text(
-                  _submitting ? '配对中…' : '配对',
+                  _submitting ? '接入中…' : '接入',
                   style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
                 ),
               ),

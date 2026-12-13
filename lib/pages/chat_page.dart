@@ -125,6 +125,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     final client = SessionSseClient(
       configStore: widget.services.configStore,
       sessionId: widget.sessionId,
+      tokenRenewer: widget.services.remoteAuth.renewToken,
       onHealthChange: (state) {
         if (!mounted) return;
         setState(() => _streamHealth = state);
