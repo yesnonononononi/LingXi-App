@@ -175,6 +175,53 @@ void main() {
       expect(store.runStatus, 'IDLE');
     });
 
+    test('只有附件的提问不会消失：userAttachments 透传到用户消息，图片与文件分开判定', () {
+      final store = ChatTurnStore();
+      const sid = '10';
+      const tid = '21';
+
+      store.applySseEvent(
+        _ev('TURN_SNAPSHOT', {
+          'sessionId': sid,
+          'turnId': tid,
+          'viewVersion': '1',
+          'view': {
+            'sessionId': sid,
+            'turnId': tid,
+            'status': 'RUNNING',
+            'viewVersion': '1',
+            'userMessage': '',
+            'userAttachments': [
+              {
+                'id': 'a1',
+                'name': 'spec.pdf',
+                'extension': 'pdf',
+                'kind': 'document',
+                'mime': 'application/pdf',
+                'sizeBytes': 1638,
+              },
+              {
+                'id': 'a2',
+                'name': 'shot.png',
+                'extension': 'png',
+                'kind': 'image',
+                'mime': 'image/png',
+                'sizeBytes': 2048,
+              },
+            ],
+            'blocks': [],
+          },
+        }),
+        sid,
+      );
+
+      final user = store.buildRenderItems().first as UserMessageRenderItem;
+      expect(user.message.text, '');
+      expect(user.message.attachments.map((a) => a.name).toList(), ['spec.pdf', 'shot.png']);
+      expect(user.message.attachments.first.isImage, isFalse);
+      expect(user.message.attachments.last.isImage, isTrue);
+    });
+
     test('viewVersion 按数值比较("10" > "9")并丢弃乱序旧快照，BLOCK_UPSERT 同版本仍更新', () {
       final store = ChatTurnStore();
       const sid = '10';

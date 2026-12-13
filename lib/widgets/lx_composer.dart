@@ -2,13 +2,33 @@ import 'package:material_ui/material_ui.dart';
 import '../api/options_api.dart';
 import '../state/session_options.dart';
 import '../theme/lx_theme.dart';
+import '../utils/attachment_display.dart';
 import 'image_lightbox.dart';
 
+/// 输入区已上传的附件引用。
+///
+/// 图片走草稿图片通道（可回填到草稿），文档与纯文本走会话附件通道，
+/// 两条通道的标识在发送时分别作为 `draftImageIds` 与 `attachmentIds` 回传。
 class ComposerAttachment {
-  const ComposerAttachment({required this.id, required this.url});
+  const ComposerAttachment({
+    required this.id,
+    required this.kind,
+    required this.name,
+    this.sizeBytes = 0,
+    this.previewUrl,
+  });
 
   final String id;
-  final String url;
+
+  /// 附件大类：`image` / `document` / `text`。
+  final String kind;
+  final String name;
+  final int sizeBytes;
+
+  /// 仅图片：草稿图片的服务端地址。
+  final String? previewUrl;
+
+  bool get isImage => kind == 'image';
 }
 
 /// 还原 PC 端 `ChatInputArea.vue` 的输入卡片：
@@ -30,7 +50,9 @@ class LxComposer extends StatefulWidget {
     required this.onStop,
     required this.onResume,
     required this.onPickImage,
+    required this.onPickFiles,
     required this.onRemoveAttachment,
+    required this.onOpenAttachment,
     required this.onSwitchWorkspace,
     required this.onOptionError,
   });
@@ -48,7 +70,9 @@ class LxComposer extends StatefulWidget {
   final VoidCallback onStop;
   final VoidCallback onResume;
   final VoidCallback onPickImage;
+  final VoidCallback onPickFiles;
   final ValueChanged<String> onRemoveAttachment;
+  final ValueChanged<ComposerAttachment> onOpenAttachment;
   final ValueChanged<String> onSwitchWorkspace;
   final ValueChanged<Object> onOptionError;
 
@@ -60,6 +84,9 @@ class _LxComposerState extends State<LxComposer> {
   final FocusNode _focusNode = FocusNode();
   bool _focused = false;
   bool _hasText = false;
+
+  int get _imageCount => widget.attachments.where((a) => a.isImage).length;
+  int get _fileCount => widget.attachments.length - _imageCount;
 
   @override
   void initState() {
@@ -123,10 +150,19 @@ class _LxComposerState extends State<LxComposer> {
                 _PlusMenuItem(
                   icon: Icons.add_photo_alternate_outlined,
                   title: '上传图片附件',
-                  subtitle: '已选 ${widget.attachments.length} / 9 张',
+                  subtitle: '已选 $_imageCount / $maxImageAttachments 张',
                   onTap: () {
                     Navigator.pop(sheetCtx);
                     widget.onPickImage();
+                  },
+                ),
+                _PlusMenuItem(
+                  icon: Icons.attach_file_rounded,
+                  title: '上传文件附件',
+                  subtitle: '已选 $_fileCount / $maxDocumentAttachments 个',
+                  onTap: () {
+                    Navigator.pop(sheetCtx);
+                    widget.onPickFiles();
                   },
                 ),
                 _PlusMenuItem(
@@ -432,6 +468,11 @@ class _LxComposerState extends State<LxComposer> {
     final opts = widget.options;
     final canSend = !widget.sending && (_hasText || widget.attachments.isNotEmpty);
     final isFullAccess = opts.permissionMode == PermissionMode.fullAccess;
+    final imageAttachments = widget.attachments.where((a) => a.isImage).toList();
+    final imageUrls = [
+      for (final attachment in imageAttachments)
+        if ((attachment.previewUrl ?? '').isNotEmpty) attachment.previewUrl!,
+    ];
 
     return Padding(
       padding: EdgeInsets.fromLTRB(
@@ -479,47 +520,15 @@ class _LxComposerState extends State<LxComposer> {
                           onRemove: () => opts.setSkillName(''),
                         ),
                       ),
-                    for (var i = 0; i < widget.attachments.length; i++)
+                    for (final attachment in widget.attachments)
                       Padding(
                         padding: const EdgeInsets.only(right: 8),
-                        child: Stack(
-                          clipBehavior: Clip.none,
-                          children: [
-                            GestureDetector(
-                              onTap: () => showImageLightbox(
-                                context,
-                                urls: widget.attachments.map((a) => a.url).toList(),
-                                initialIndex: i,
-                              ),
-                              child: ClipRRect(
-                                borderRadius: BorderRadius.circular(10),
-                                child: Image.network(
-                                  widget.attachments[i].url,
-                                  width: 48,
-                                  height: 48,
-                                  fit: BoxFit.cover,
-                                ),
-                              ),
-                            ),
-                            Positioned(
-                              top: -5,
-                              right: -5,
-                              child: GestureDetector(
-                                onTap: () =>
-                                    widget.onRemoveAttachment(widget.attachments[i].id),
-                                child: Container(
-                                  width: 18,
-                                  height: 18,
-                                  decoration: BoxDecoration(
-                                    color: colors.surface,
-                                    shape: BoxShape.circle,
-                                    border: Border.all(color: colors.borderDefault),
-                                  ),
-                                  child: Icon(Icons.close, size: 11, color: colors.textPrimary),
-                                ),
-                              ),
-                            ),
-                          ],
+                        child: _AttachmentChip(
+                          attachment: attachment,
+                          imageUrls: imageUrls,
+                          imageIndex: imageAttachments.indexOf(attachment),
+                          onOpen: () => widget.onOpenAttachment(attachment),
+                          onRemove: () => widget.onRemoveAttachment(attachment.id),
                         ),
                       ),
                   ],
@@ -714,6 +723,126 @@ class _LxComposerState extends State<LxComposer> {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// 附件条上的一格：图片显示缩略图（点开看大图），文档/文本显示文件名卡片（点开用系统程序打开）。
+class _AttachmentChip extends StatelessWidget {
+  const _AttachmentChip({
+    required this.attachment,
+    required this.imageUrls,
+    required this.imageIndex,
+    required this.onOpen,
+    required this.onRemove,
+  });
+
+  final ComposerAttachment attachment;
+
+  /// 本批图片的完整地址列表：点开后可以左右滑着看。
+  final List<String> imageUrls;
+  final int imageIndex;
+  final VoidCallback onOpen;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.lx;
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        GestureDetector(
+          onTap: () {
+            if (attachment.isImage && imageUrls.isNotEmpty) {
+              showImageLightbox(
+                context,
+                urls: imageUrls,
+                initialIndex: imageIndex.clamp(0, imageUrls.length - 1),
+              );
+            } else {
+              onOpen();
+            }
+          },
+          child: attachment.isImage
+              ? ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: Image.network(
+                    attachment.previewUrl ?? '',
+                    width: 48,
+                    height: 48,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, _, _) => Container(
+                      width: 48,
+                      height: 48,
+                      color: colors.surfaceSunken,
+                      child: Icon(Icons.broken_image_outlined, size: 18, color: colors.textMuted),
+                    ),
+                  ),
+                )
+              : Container(
+                  constraints: const BoxConstraints(maxWidth: 168),
+                  padding: const EdgeInsets.fromLTRB(7, 6, 10, 6),
+                  decoration: BoxDecoration(
+                    color: colors.surfaceSunken,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: colors.borderSubtle),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 26,
+                        height: 26,
+                        decoration: BoxDecoration(
+                          color: colors.accentSoft,
+                          borderRadius: BorderRadius.circular(7),
+                        ),
+                        child: Icon(Icons.description_outlined, size: 14, color: colors.accent),
+                      ),
+                      const SizedBox(width: 7),
+                      Flexible(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              attachment.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 12, color: colors.textPrimary),
+                            ),
+                            Text(
+                              attachmentMetaText(
+                                name: attachment.name,
+                                sizeBytes: attachment.sizeBytes,
+                              ),
+                              style: TextStyle(fontSize: 10, color: colors.textMuted),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+        ),
+        Positioned(
+          top: -5,
+          right: -5,
+          child: GestureDetector(
+            onTap: onRemove,
+            child: Container(
+              width: 18,
+              height: 18,
+              decoration: BoxDecoration(
+                color: colors.surface,
+                shape: BoxShape.circle,
+                border: Border.all(color: colors.borderDefault),
+              ),
+              child: Icon(Icons.close, size: 11, color: colors.textPrimary),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

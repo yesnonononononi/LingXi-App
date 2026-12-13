@@ -1,7 +1,10 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
+import '../api/attachment_api.dart';
 import '../api/session_api.dart';
 import '../theme/lx_theme.dart';
+import '../utils/attachment_display.dart';
 import 'image_lightbox.dart';
 import 'lx_markdown.dart';
 
@@ -13,10 +16,14 @@ class MessageBubble extends StatefulWidget {
     super.key,
     required this.message,
     required this.resolveImageUrl,
+    required this.resolveAttachmentUrl,
   });
 
   final SessionMessageVO message;
   final String Function(String src) resolveImageUrl;
+
+  /// 附件标识 → 可访问地址（图片预览与文件下载共用）。
+  final String Function(String attachmentId) resolveAttachmentUrl;
 
   @override
   State<MessageBubble> createState() => _MessageBubbleState();
@@ -54,6 +61,18 @@ class _MessageBubbleState extends State<MessageBubble> {
     final colors = context.lx;
     final msg = widget.message;
     final resolvedImages = msg.imageUrls.map(widget.resolveImageUrl).toList();
+    final fileAttachments = [
+      for (final attachment in msg.attachments)
+        if (!attachment.isImage) attachment,
+    ];
+    // 统一附件里的图片优先：发送链路会把草稿图片转成会话附件，
+    // 两者都在时再拼 imageUrls 会把同一张图渲两遍。
+    final attachmentImages = [
+      for (final attachment in msg.attachments)
+        if (attachment.isImage && attachment.id.isNotEmpty)
+          widget.resolveAttachmentUrl(attachment.id),
+    ];
+    final images = attachmentImages.isNotEmpty ? attachmentImages : resolvedImages;
     final text = msg.text ?? '';
     final clock = _formatClock(msg.createTime);
 
@@ -70,7 +89,7 @@ class _MessageBubbleState extends State<MessageBubble> {
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
                 Container(
-                  padding: resolvedImages.isNotEmpty && text.trim().isEmpty
+                  padding: (images.isNotEmpty || fileAttachments.isNotEmpty) && text.trim().isEmpty
                       ? const EdgeInsets.all(8)
                       : const EdgeInsets.symmetric(horizontal: 15, vertical: 10),
                   decoration: BoxDecoration(
@@ -81,8 +100,23 @@ class _MessageBubbleState extends State<MessageBubble> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      if (resolvedImages.isNotEmpty) ...[
-                        MessageImageGrid(urls: resolvedImages),
+                      if (images.isNotEmpty) ...[
+                        MessageImageGrid(urls: images),
+                        if (text.trim().isNotEmpty || fileAttachments.isNotEmpty)
+                          const SizedBox(height: 8),
+                      ],
+                      if (fileAttachments.isNotEmpty) ...[
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            for (final attachment in fileAttachments)
+                              MessageAttachmentCard(
+                                attachment: attachment,
+                                url: widget.resolveAttachmentUrl(attachment.id),
+                              ),
+                          ],
+                        ),
                         if (text.trim().isNotEmpty) const SizedBox(height: 8),
                       ],
                       if (text.isNotEmpty)
@@ -126,8 +160,8 @@ class _MessageBubbleState extends State<MessageBubble> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (resolvedImages.isNotEmpty) ...[
-            MessageImageGrid(urls: resolvedImages),
+          if (images.isNotEmpty) ...[
+            MessageImageGrid(urls: images),
             if (text.trim().isNotEmpty) const SizedBox(height: 10),
           ],
           if (text.trim().isNotEmpty)
@@ -162,6 +196,94 @@ class _MessageBubbleState extends State<MessageBubble> {
         ],
       ),
     );
+  }
+}
+
+/// 用户消息里的文件附件卡片：点击用系统浏览器/程序打开。
+class MessageAttachmentCard extends StatelessWidget {
+  const MessageAttachmentCard({
+    super.key,
+    required this.attachment,
+    required this.url,
+  });
+
+  final MessageAttachmentVO attachment;
+  final String url;
+
+  Future<void> _open(BuildContext context) async {
+    if (url.isEmpty) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    try {
+      final opened = await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+      if (!opened) {
+        messenger?.showSnackBar(const SnackBar(content: Text('没有可打开该文件的应用')));
+      }
+    } catch (_) {
+      messenger?.showSnackBar(const SnackBar(content: Text('打开附件失败，请重试')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.lx;
+    return GestureDetector(
+      onTap: () => _open(context),
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 210),
+        padding: const EdgeInsets.fromLTRB(7, 6, 10, 6),
+        decoration: BoxDecoration(
+          color: colors.surfaceSunken,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: colors.borderSubtle),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 26,
+              height: 26,
+              decoration: BoxDecoration(
+                color: colors.accentSoft,
+                borderRadius: BorderRadius.circular(7),
+              ),
+              child: Icon(Icons.description_outlined, size: 14, color: colors.accent),
+            ),
+            const SizedBox(width: 7),
+            Flexible(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    attachment.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12, color: colors.textPrimary),
+                  ),
+                  Text(
+                    _metaText(),
+                    style: TextStyle(fontSize: 10, color: colors.textMuted),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 格式 · 页数 · 体积；未知项直接跳过，不占位。
+  String _metaText() {
+    final name = attachment.name;
+    final parts = <String>[
+      attachment.extension.isNotEmpty ? attachment.extension.toUpperCase() : attachmentExtLabel(name),
+    ];
+    final pages = attachment.pageCount;
+    if (pages != null && pages > 0) parts.add('$pages 页');
+    final size = formatAttachmentSize(attachment.sizeBytes);
+    if (size.isNotEmpty) parts.add(size);
+    return parts.join(' · ');
   }
 }
 

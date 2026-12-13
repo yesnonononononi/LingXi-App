@@ -1,4 +1,5 @@
 import 'dart:convert';
+import '../api/attachment_api.dart';
 import '../api/session_api.dart';
 import '../api/sse_client.dart';
 import '../utils/tool_call_card.dart';
@@ -131,6 +132,7 @@ class ChatTurnStore {
     required String commandId,
     required String text,
     List<String> imageUrls = const [],
+    List<MessageAttachmentVO> attachments = const [],
   }) {
     BigInt? maxExistingTurn;
     for (final tid in _turns.keys) {
@@ -144,6 +146,7 @@ class ChatTurnStore {
       commandId: commandId,
       text: text,
       imageUrls: imageUrls,
+      attachments: attachments,
       afterTurnId: maxExistingTurn,
       createdAtMillis: DateTime.now().millisecondsSinceEpoch,
     );
@@ -461,6 +464,7 @@ class ChatTurnStore {
             type: 'USER',
             text: opt.text,
             imageUrls: opt.imageUrls,
+            attachments: opt.attachments,
             createTime: opt.createdAtMillis,
           ),
           startedAtMillis: opt.createdAtMillis,
@@ -512,7 +516,7 @@ class ChatTurnStore {
     final startedAtMillis = _resolveStartedAtMillis(turn, turnMeta);
 
     final userText = turn.userMessage ?? '';
-    if (userText.isNotEmpty || turn.userImageUrls.isNotEmpty) {
+    if (userText.isNotEmpty || turn.userImageUrls.isNotEmpty || turn.userAttachments.isNotEmpty) {
       items.add(
         UserMessageRenderItem(
           '$prefix:user',
@@ -522,6 +526,7 @@ class ChatTurnStore {
             type: 'USER',
             text: userText,
             imageUrls: turn.userImageUrls,
+            attachments: turn.userAttachments,
             createTime: startedAtMillis,
           ),
           startedAtMillis: startedAtMillis,
@@ -887,6 +892,7 @@ class ChatTurnStore {
     if (view.userMessage != null) entry.userMessage = view.userMessage;
     if (view.userMessageId != null) entry.userMessageId = view.userMessageId;
     if (view.userImageUrls.isNotEmpty) entry.userImageUrls = view.userImageUrls;
+    if (view.userAttachments.isNotEmpty) entry.userAttachments = view.userAttachments;
     if (view.resumeSupplements.isNotEmpty) entry.resumeSupplements = view.resumeSupplements;
 
     for (final blk in view.blocks) {
@@ -926,7 +932,9 @@ class ChatTurnStore {
       final tidNum = parseNumericId(entry.key);
       final isNewer = opt.afterTurnId == null || (tidNum != null && tidNum > opt.afterTurnId!);
       final hasUser =
-          (entry.value.userMessage?.isNotEmpty ?? false) || entry.value.userImageUrls.isNotEmpty;
+          (entry.value.userMessage?.isNotEmpty ?? false) ||
+          entry.value.userImageUrls.isNotEmpty ||
+          entry.value.userAttachments.isNotEmpty;
       if (isNewer && hasUser) {
         entry.value.startedAtMillis ??= opt.createdAtMillis;
         _optimistic = null;
@@ -951,6 +959,7 @@ class _OptimisticTurn {
     required this.commandId,
     required this.text,
     required this.imageUrls,
+    required this.attachments,
     required this.afterTurnId,
     required this.createdAtMillis,
   });
@@ -958,6 +967,7 @@ class _OptimisticTurn {
   final String commandId;
   final String text;
   final List<String> imageUrls;
+  final List<MessageAttachmentVO> attachments;
   final BigInt? afterTurnId;
   final int createdAtMillis;
 }
@@ -971,6 +981,7 @@ class _TurnEntry {
   String? userMessage;
   String? userMessageId;
   List<String> userImageUrls = const [];
+  List<MessageAttachmentVO> userAttachments = const [];
   List<ResumeSupplementVO> resumeSupplements = const [];
   String? errorNotice;
   int? startedAtMillis;

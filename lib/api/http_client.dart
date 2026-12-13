@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
+import 'package:http_parser/http_parser.dart';
+import 'package:mime/mime.dart';
 import '../config/app_config.dart';
 
 /// 后端统一响应信封的成功业务码。
@@ -219,11 +221,19 @@ class LxHttpClient {
     return payloadData as T;
   }
 
-  /// 上传本地文件（multipart/form-data），与后端草稿图片接口一致。
+  /// 上传本地文件（multipart/form-data），草稿图片与会话附件两个通道共用。
+  ///
+  /// 必须显式写 Content-Type：multipart part 默认是 `application/octet-stream`，
+  /// 后端按它判图片/文档类别，缺了就会被当成不认识的类型退回。
+  ///
+  /// @param contentType 调用方已知的 MIME；省略时按文件名后缀推断
+  /// @param fileName    展示用文件名；省略时取路径末段
   Future<T> uploadFile<T>(
     String path,
     String filePath,
     String fieldName, {
+    String? fileName,
+    String? contentType,
     T Function(dynamic rawData)? decoder,
   }) async {
     final config = configStore.config;
@@ -239,7 +249,13 @@ class LxHttpClient {
         if (token.isNotEmpty) {
           req.headers['Authorization'] = 'Bearer $token';
         }
-        req.files.add(await http.MultipartFile.fromPath(fieldName, filePath));
+        final resolved = contentType ?? lookupMimeType(filePath) ?? 'application/octet-stream';
+        req.files.add(await http.MultipartFile.fromPath(
+          fieldName,
+          filePath,
+          filename: fileName,
+          contentType: MediaType.parse(resolved),
+        ));
         return req;
       },
       auth: true,

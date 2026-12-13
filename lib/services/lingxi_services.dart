@@ -1,4 +1,5 @@
 import '../api/agent_api.dart';
+import '../api/attachment_api.dart';
 import '../api/device_identity.dart';
 import '../api/draft_api.dart';
 import '../api/http_client.dart';
@@ -21,6 +22,7 @@ class LingXiServices {
     required this.agentApi,
     required this.optionsApi,
     required this.draftApi,
+    required this.attachmentApi,
     required this.toolCallApi,
   });
 
@@ -33,6 +35,7 @@ class LingXiServices {
   final AgentApi agentApi;
   final OptionsApi optionsApi;
   final DraftApi draftApi;
+  final AttachmentApi attachmentApi;
   final ToolCallApi toolCallApi;
 
   static Future<LingXiServices> initialize() async {
@@ -58,6 +61,7 @@ class LingXiServices {
       agentApi: AgentApi(httpClient),
       optionsApi: OptionsApi(httpClient),
       draftApi: DraftApi(httpClient),
+      attachmentApi: AttachmentApi(httpClient),
       toolCallApi: ToolCallApi(httpClient),
     );
     await remoteAuth.ensureFreshToken();

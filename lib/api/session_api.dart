@@ -1,4 +1,5 @@
 import '../utils/tool_call_card.dart';
+import 'attachment_api.dart';
 import 'http_client.dart';
 
 class SessionVO {
@@ -89,6 +90,7 @@ class SessionMessageVO {
     this.type,
     this.text,
     this.imageUrls = const [],
+    this.attachments = const [],
     this.thinking,
     this.toolCallId,
     this.toolCall,
@@ -102,6 +104,8 @@ class SessionMessageVO {
   final String? type;
   final String? text;
   final List<String> imageUrls;
+  /// 本条消息附带的图片与文件附件（后端统一附件契约）。
+  final List<MessageAttachmentVO> attachments;
   final String? thinking;
   final String? toolCallId;
   final ToolCallVO? toolCall;
@@ -121,6 +125,7 @@ class SessionMessageVO {
       type: json['type']?.toString(),
       text: json['text']?.toString(),
       imageUrls: urls,
+      attachments: MessageAttachmentVO.fromList(json['attachments']),
       thinking: json['thinking']?.toString(),
       toolCallId: json['toolCallId']?.toString(),
       toolCall: rawToolCall is Map
@@ -245,6 +250,7 @@ class TurnViewVO {
     this.userMessage,
     this.userMessageId,
     this.userImageUrls = const [],
+    this.userAttachments = const [],
     this.resumeSupplements = const [],
     this.blocks = const [],
     this.submitMode,
@@ -257,6 +263,7 @@ class TurnViewVO {
   final String? userMessage;
   final String? userMessageId;
   final List<String> userImageUrls;
+  final List<MessageAttachmentVO> userAttachments;
   final List<ResumeSupplementVO> resumeSupplements;
   final List<ChatBlockVO> blocks;
   final String? submitMode;
@@ -288,6 +295,7 @@ class TurnViewVO {
       userMessage: json['userMessage']?.toString(),
       userMessageId: json['userMessageId']?.toString(),
       userImageUrls: urls,
+      userAttachments: MessageAttachmentVO.fromList(json['userAttachments']),
       resumeSupplements: supps,
       blocks: parsedBlocks,
       submitMode: json['submitMode']?.toString(),

@@ -46,6 +46,7 @@ class AgentApi {
     String? modelId,
     SubmitMode mode = SubmitMode.auto,
     List<String> draftImageIds = const [],
+    List<String> attachmentIds = const [],
   }) {
     final fields = <FormFieldEntry>[
       FormFieldEntry('input', input),
@@ -59,6 +60,8 @@ class AgentApi {
         FormFieldEntry('mode', mode.wire),
       for (final imageId in draftImageIds)
         FormFieldEntry('draftImageIds', imageId),
+      for (final attachmentId in attachmentIds)
+        FormFieldEntry('attachmentIds', attachmentId),
     ];
 
     return _http.request<ChatAcceptanceVO>(

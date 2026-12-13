@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'package:file_selector/file_selector.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../api/agent_api.dart';
+import '../api/attachment_api.dart';
 import '../api/http_client.dart';
 import '../api/options_api.dart';
 import '../api/sse_client.dart';
@@ -9,6 +12,7 @@ import '../services/lingxi_services.dart';
 import '../state/chat_turn_store.dart';
 import '../state/session_options.dart';
 import '../theme/lx_theme.dart';
+import '../utils/attachment_display.dart';
 import '../widgets/assistant_turn_view.dart';
 import '../widgets/card_deck.dart';
 import '../widgets/lx_composer.dart';
@@ -321,33 +325,113 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   }
 
   Future<void> _pickImage() async {
-    final remaining = 9 - _attachments.length;
+    final remaining = maxImageAttachments - _attachments.where((a) => a.isImage).length;
     if (remaining <= 0) {
-      _showToast('最多只能附带 9 张图片');
+      _showToast('每条消息最多上传 $maxImageAttachments 张图片');
       return;
     }
     final files = await _imagePicker.pickMultiImage(imageQuality: 85, limit: remaining);
     if (files.isEmpty || !mounted) return;
+    await _uploadImages(files.take(remaining).toList());
+  }
 
-    for (final file in files.take(remaining)) {
+  /// 上传图片到草稿目录：字节先落盘，发送时只回传标识。失败即停，已成功的留在附件条里。
+  Future<void> _uploadImages(List<XFile> files) async {
+    for (final file in files) {
       try {
         final uploaded = await widget.services.draftApi.uploadDraftImage(
           widget.sessionId,
           file.path,
+          fileName: file.name,
         );
         if (!mounted) return;
         setState(() {
           _attachments.add(
             ComposerAttachment(
               id: uploaded.id,
-              url: widget.services.draftApi.draftImageUrl(widget.sessionId, uploaded.id),
+              kind: 'image',
+              name: uploaded.name ?? file.name,
+              previewUrl: widget.services.draftApi.draftImageUrl(widget.sessionId, uploaded.id),
             ),
           );
         });
       } catch (error) {
         if (mounted) _showToast(describeError(error));
-        break;
+        return;
       }
+    }
+  }
+
+  /// 选任意文件：图片仍走草稿图片通道，文档与纯文本走会话附件通道（后端才是格式权威）。
+  Future<void> _pickFiles() async {
+    final remaining = maxDocumentAttachments - _attachments.where((a) => !a.isImage).length;
+    if (remaining <= 0) {
+      _showToast('每条消息最多附带 $maxDocumentAttachments 个文档附件');
+      return;
+    }
+    List<XFile> picked;
+    try {
+      picked = await openFiles();
+    } catch (_) {
+      if (mounted) _showToast('打不开文件选择器，请重试');
+      return;
+    }
+    if (picked.isEmpty || !mounted) return;
+    if (picked.length > remaining) {
+      _showToast('每条消息最多附带 $maxDocumentAttachments 个文档附件');
+    }
+    await _uploadFiles(picked.take(remaining).toList());
+  }
+
+  Future<void> _uploadFiles(List<XFile> files) async {
+    for (final file in files) {
+      final path = file.path;
+      if (path.isEmpty) {
+        _showToast('读不到 ${file.name}，请换一个位置再试');
+        continue;
+      }
+      if (isImageFileName(file.name)) {
+        if (_attachments.where((a) => a.isImage).length >= maxImageAttachments) {
+          _showToast('每条消息最多上传 $maxImageAttachments 张图片');
+          continue;
+        }
+        await _uploadImages([file]);
+        continue;
+      }
+      try {
+        final uploaded = await widget.services.attachmentApi.upload(
+          widget.sessionId,
+          path,
+          fileName: file.name,
+        );
+        if (!mounted) return;
+        setState(() {
+          _attachments.add(
+            ComposerAttachment(
+              id: uploaded.id,
+              kind: uploaded.kind,
+              name: uploaded.name,
+              sizeBytes: uploaded.sizeBytes,
+            ),
+          );
+        });
+      } catch (error) {
+        if (mounted) _showToast(describeError(error));
+        return;
+      }
+    }
+  }
+
+  /// 打开输入区的文件附件：交给系统浏览器/默认程序，图片不走这里（点缩略图看大图就行）。
+  Future<void> _openComposerAttachment(ComposerAttachment attachment) async {
+    if (attachment.isImage) return;
+    final url = widget.services.attachmentApi.attachmentUrl(widget.sessionId, attachment.id);
+    if (url.isEmpty) return;
+    try {
+      final opened = await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+      if (!opened && mounted) _showToast('没有可打开该文件的应用');
+    } catch (_) {
+      if (mounted) _showToast('打开附件失败，请重试');
     }
   }
 
@@ -359,12 +443,31 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   Future<void> _send() async {
     final raw = _inputController.text.trim();
-    final imageIds = _attachments.map((a) => a.id).toList();
-    if ((raw.isEmpty && imageIds.isEmpty) || _sending) return;
+    final imageIds = [for (final attachment in _attachments) if (attachment.isImage) attachment.id];
+    final attachmentIds = [
+      for (final attachment in _attachments)
+        if (!attachment.isImage) attachment.id,
+    ];
+    if ((raw.isEmpty && imageIds.isEmpty && attachmentIds.isEmpty) || _sending) return;
 
     final commandId = newCommandId();
     final fullInput = _composeInput(raw);
-    final imageUrls = _attachments.map((a) => a.url).toList();
+    final imageUrls = _attachments
+        .where((a) => a.isImage)
+        .map((a) => a.previewUrl ?? '')
+        .where((url) => url.isNotEmpty)
+        .toList();
+    final fileAttachments = [
+      for (final attachment in _attachments)
+        if (!attachment.isImage)
+          MessageAttachmentVO(
+            id: attachment.id,
+            name: attachment.name,
+            extension: fileExtension(attachment.name),
+            kind: attachment.kind,
+            sizeBytes: attachment.sizeBytes,
+          ),
+    ];
     final wasIdle = _store.runStatus != 'RUNNING';
 
     setState(() {
@@ -375,6 +478,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           commandId: commandId,
           text: fullInput,
           imageUrls: imageUrls,
+          attachments: fileAttachments,
         );
       }
     });
@@ -389,6 +493,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         commandId: commandId,
         mode: _options.mode,
         draftImageIds: imageIds,
+        attachmentIds: attachmentIds,
       );
       if (!mounted) return;
       _inputController.clear();
@@ -457,6 +562,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   String _resolveImageUrl(String src) {
     return widget.services.httpClient.absoluteUrl(src, withToken: true);
+  }
+
+  /// 会话附件地址（图片内联预览、文件下载共用同一个接口）。
+  String _resolveAttachmentUrl(String attachmentId) {
+    return widget.services.attachmentApi.attachmentUrl(widget.sessionId, attachmentId);
   }
 
   void _goPair({bool expired = false}) {
@@ -663,9 +773,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                 onStop: _stop,
                 onResume: _resume,
                 onPickImage: _pickImage,
+                onPickFiles: _pickFiles,
                 onRemoveAttachment: (id) {
                   setState(() => _attachments.removeWhere((a) => a.id == id));
                 },
+                onOpenAttachment: _openComposerAttachment,
                 onSwitchWorkspace: _switchWorkspace,
                 onOptionError: (err) => _showToast(describeError(err)),
               ),
@@ -683,6 +795,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           key: ValueKey(item.key),
           message: message,
           resolveImageUrl: _resolveImageUrl,
+          resolveAttachmentUrl: _resolveAttachmentUrl,
         ),
       AssistantTurnRenderItem() => AssistantTurnView(
           key: ValueKey(item.key),
@@ -727,6 +840,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           key: ValueKey(item.key),
           message: message,
           resolveImageUrl: _resolveImageUrl,
+          resolveAttachmentUrl: _resolveAttachmentUrl,
         ),
     };
   }

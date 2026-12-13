@@ -20,11 +20,12 @@ class DraftApi {
 
   final LxHttpClient _http;
 
-  Future<DraftImageVO> uploadDraftImage(String sessionId, String filePath) {
+  Future<DraftImageVO> uploadDraftImage(String sessionId, String filePath, {String? fileName}) {
     return _http.uploadFile<DraftImageVO>(
       '/session/${Uri.encodeComponent(sessionId)}/draft/images',
       filePath,
       'image',
+      fileName: fileName,
       decoder: (raw) => DraftImageVO.fromJson(Map<String, dynamic>.from(raw as Map)),
     );
   }
